@@ -1,0 +1,9 @@
+packages:
+  - apps/android-playground
+  - packages/shared
+  - packages/core
+  - packages/playground
+  - packages/visualizer
+  - packages/playground-app
+  - packages/android
+  - packages/android-playground

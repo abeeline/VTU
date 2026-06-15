@@ -1,0 +1,17 @@
+node_modules/
+.nx/
+.DS_Store
+
+dist/
+dist-inspect/
+**/dist/
+**/*.tsbuildinfo
+dist-windows/
+dist-windows.zip
+
+**/midscene_run/
+**/extension_output/
+**/playwright-report/
+test-results/
+coverage/
+coverage-ai/
