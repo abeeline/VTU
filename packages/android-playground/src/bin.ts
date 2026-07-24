@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { launchPreparedPlaygroundPlatform } from '@midscene/playground';
@@ -21,33 +22,128 @@ function resolveFirstExistingDir(
   );
 }
 
-function configurePortableAdb() {
-  const binName = process.platform === 'win32' ? 'adb.exe' : 'adb';
-  const execDir = path.dirname(process.execPath);
-  const adbDir = resolveFirstExistingDir(
-    [
-      // midscene-playground.exe layout: dist-windows/platform-tools
-      path.join(execDir, 'platform-tools'),
-      // start.bat layout: dist-windows/runtime/node.exe
-      path.join(execDir, '../platform-tools'),
-      // package runtime layout: dist-windows/app/dist/bundle.cjs
-      path.resolve(__dirname, '../../platform-tools'),
-      path.resolve(__dirname, '../../../platform-tools'),
-      // Monorepo development fallback.
-      path.resolve(__dirname, '../../../../dist-windows/platform-tools'),
-    ],
-    binName,
+function normalizeComparablePath(item: string): string {
+  const normalized = path.resolve(item);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function findExecutableOnPath(
+  binName: string,
+  ignoredDirs: string[] = [],
+): string | null {
+  const ignored = new Set(ignoredDirs.map(normalizeComparablePath));
+  const pathValue = process.env.PATH || '';
+  const pathDirs = pathValue.split(path.delimiter).filter(Boolean);
+
+  for (const dir of pathDirs) {
+    if (ignored.has(normalizeComparablePath(dir))) {
+      continue;
+    }
+
+    const binPath = path.join(dir, binName);
+    if (fs.existsSync(binPath)) {
+      return binPath;
+    }
+  }
+
+  return null;
+}
+
+function configureAdbEnv(adbPath: string, source: 'system' | 'portable') {
+  const adbDir = path.dirname(adbPath);
+  const sdkRoot =
+    path.basename(adbDir).toLowerCase() === 'platform-tools'
+      ? path.dirname(adbDir)
+      : adbDir;
+
+  console.log(
+    source === 'system'
+      ? `[ADB] Using system ADB: ${adbPath}`
+      : `[ADB] System ADB was not found. Using installed portable ADB: ${adbPath}`,
   );
 
-  if (!adbDir) {
+  process.env.MIDSCENE_ADB_PATH = adbPath;
+  process.env.ANDROID_HOME = process.env.ANDROID_HOME || sdkRoot;
+  process.env.ANDROID_SDK_ROOT = process.env.ANDROID_SDK_ROOT || sdkRoot;
+  process.env.PATH =
+    adbDir + (process.platform === 'win32' ? ';' : ':') + process.env.PATH;
+}
+
+function downloadPortableAdb(installDir: string) {
+  if (process.platform !== 'win32') {
+    throw new Error(
+      'ADB was not found in PATH and automatic platform-tools installation is only implemented for the Windows portable launcher.',
+    );
+  }
+
+  const installRoot = path.dirname(installDir);
+  const cacheDir = path.join(installRoot, '.cache');
+  const zipPath = path.join(cacheDir, 'platform-tools-latest-windows.zip');
+  const downloadUrl =
+    'https://dl.google.com/android/repository/platform-tools-latest-windows.zip';
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
+    `New-Item -ItemType Directory -Force -Path ${JSON.stringify(cacheDir)} | Out-Null`,
+    `Invoke-WebRequest -Uri ${JSON.stringify(downloadUrl)} -OutFile ${JSON.stringify(zipPath)}`,
+    `if (Test-Path ${JSON.stringify(installDir)}) { Remove-Item -Recurse -Force ${JSON.stringify(installDir)} }`,
+    `Expand-Archive -Force ${JSON.stringify(zipPath)} -DestinationPath ${JSON.stringify(installRoot)}`,
+  ].join('; ');
+
+  console.log('[ADB] System ADB was not found in PATH.');
+  console.log(`[ADB] Installing Android platform-tools to: ${installDir}`);
+  execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script],
+    {
+      stdio: 'inherit',
+    },
+  );
+}
+
+function configureAdb() {
+  const binName = process.platform === 'win32' ? 'adb.exe' : 'adb';
+  const execDir = path.dirname(process.execPath);
+  const portableAdbDirs = [
+    // midscene-playground.exe layout: dist-windows/platform-tools
+    path.join(execDir, 'platform-tools'),
+    // start.bat layout: dist-windows/runtime/node.exe
+    path.join(execDir, '../platform-tools'),
+    // package runtime layout: dist-windows/app/dist/bundle.cjs
+    path.resolve(__dirname, '../../platform-tools'),
+    path.resolve(__dirname, '../../../platform-tools'),
+    // Monorepo development fallback.
+    path.resolve(__dirname, '../../../../dist-windows/platform-tools'),
+  ];
+
+  const portableAdbDir = resolveFirstExistingDir(portableAdbDirs, binName);
+  const systemAdbPath = findExecutableOnPath(
+    binName,
+    portableAdbDir ? [portableAdbDir] : portableAdbDirs,
+  );
+
+  if (systemAdbPath) {
+    configureAdbEnv(systemAdbPath, 'system');
     return;
   }
 
-  console.log(`[Portable] Found local ADB suite at: ${adbDir}`);
-  process.env.ANDROID_HOME = adbDir;
-  process.env.ANDROID_SDK_ROOT = adbDir;
-  process.env.PATH =
-    adbDir + (process.platform === 'win32' ? ';' : ':') + process.env.PATH;
+  const installDir =
+    portableAdbDir ||
+    uniquePaths(portableAdbDirs).find((dir) =>
+      fs.existsSync(path.dirname(dir)),
+    ) ||
+    path.join(execDir, '../platform-tools');
+
+  if (!portableAdbDir) {
+    downloadPortableAdb(installDir);
+  }
+
+  const adbPath = path.join(installDir, binName);
+  if (!fs.existsSync(adbPath)) {
+    throw new Error(`ADB installation failed. Expected executable: ${adbPath}`);
+  }
+
+  configureAdbEnv(adbPath, 'portable');
 }
 
 function resolveStaticDir(): string {
@@ -75,7 +171,7 @@ function resolveStaticDir(): string {
   return staticDir;
 }
 
-configurePortableAdb();
+configureAdb();
 
 // Prevent background promise rejections or exceptions from crashing the server
 process.on('unhandledRejection', (reason) => {

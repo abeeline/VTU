@@ -1,3 +1,4 @@
+import { MIDSCENE_ADB_PATH, globalConfigManager } from '@midscene/shared/env';
 import { getDebug } from '@midscene/shared/logger';
 import { ADB, type Device } from 'appium-adb';
 
@@ -31,6 +32,15 @@ function parseResolution(stdout: string): string | undefined {
   return undefined;
 }
 
+function createAdbOptions(timeoutMs: number) {
+  const adbPath = globalConfigManager.getEnvConfigValue(MIDSCENE_ADB_PATH);
+
+  return {
+    adbExecTimeout: timeoutMs,
+    executable: adbPath ? { path: adbPath, defaultArgs: [] } : undefined,
+  };
+}
+
 async function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
@@ -55,16 +65,12 @@ async function withTimeout<T>(
 }
 
 async function createAdbForDetailLookup(): Promise<ADB> {
-  return await ADB.createADB({
-    adbExecTimeout: DETAIL_LOOKUP_ADB_TIMEOUT_MS,
-  });
+  return await ADB.createADB(createAdbOptions(DETAIL_LOOKUP_ADB_TIMEOUT_MS));
 }
 
 export async function getConnectedDevices(): Promise<Device[]> {
   try {
-    const adb = await ADB.createADB({
-      adbExecTimeout: 60000,
-    });
+    const adb = await ADB.createADB(createAdbOptions(60000));
     const devices = await adb.getConnectedDevices();
 
     debugUtils(`Found ${devices.length} connected devices: `, devices);
