@@ -87,6 +87,16 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return payload as T;
 }
 
+async function pollJson<T>(url: string): Promise<T> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 5_000);
+  try {
+    return await requestJson<T>(url, { signal: controller.signal });
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
 const CASE_TEMPLATE = `前置条件：
 - 测试可以从手机当前任意页面开始。
 
@@ -114,9 +124,10 @@ export function AgentDevicePlanner({
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
   const [timeoutSeconds, setTimeoutSeconds] = useState(180);
-  const [retries, setRetries] = useState(0);
+  const [retries, setRetries] = useState(1);
   const [failFast, setFailFast] = useState(false);
   const [run, setRun] = useState<PlannerRun>();
+  const [stopping, setStopping] = useState(false);
   const [explorationGoal, setExplorationGoal] = useState('');
   const [explorationPlan, setExplorationPlan] = useState<ExplorationPlan>();
   const [planning, setPlanning] = useState(false);
@@ -162,14 +173,32 @@ export function AgentDevicePlanner({
 
   useEffect(() => {
     if (!runActive || !run) return;
+    let consecutiveFailures = 0;
+    let polling = false;
     const poll = async () => {
+      if (polling) return;
+      polling = true;
       try {
-        setRun(await requestJson<PlannerRun>(api(`/planner/runs/${run.id}`)));
+        setRun(await pollJson<PlannerRun>(api(`/planner/runs/${run.id}`)));
+        if (consecutiveFailures >= 5) {
+          message.success('Planner status connection restored');
+        }
+        consecutiveFailures = 0;
       } catch (error) {
-        message.error(error instanceof Error ? error.message : String(error));
+        consecutiveFailures += 1;
+        if (consecutiveFailures === 1) {
+          message.warning('Planner status is temporarily unavailable');
+        }
+        if (consecutiveFailures === 5) {
+          message.warning(
+            'Planner status connection is interrupted; recovery continues automatically',
+          );
+        }
+      } finally {
+        polling = false;
       }
     };
-    const timer = window.setInterval(poll, 900);
+    const timer = window.setInterval(poll, 1_200);
     void poll();
     return () => window.clearInterval(timer);
   }, [api, run?.id, runActive]);
@@ -277,15 +306,18 @@ export function AgentDevicePlanner({
   }, [api, explorationGoal]);
 
   const stopRun = useCallback(async () => {
-    if (!run) return;
+    if (!run || stopping) return;
+    setStopping(true);
     try {
       await requestJson(api(`/planner/runs/${run.id}/cancel`), {
         method: 'POST',
       });
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStopping(false);
     }
-  }, [api, run]);
+  }, [api, run, stopping]);
 
   const selectedCase = useMemo(
     () => cases.find((item) => item.id === selectedId),
@@ -524,7 +556,12 @@ export function AgentDevicePlanner({
           fast
         </span>
         {runActive ? (
-          <Button danger icon={<StopOutlined />} onClick={() => void stopRun()}>
+          <Button
+            danger
+            icon={<StopOutlined />}
+            loading={stopping}
+            onClick={() => void stopRun()}
+          >
             Stop
           </Button>
         ) : (

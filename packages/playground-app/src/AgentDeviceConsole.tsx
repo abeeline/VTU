@@ -122,6 +122,16 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return payload as T;
 }
 
+async function pollJson<T>(url: string): Promise<T> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 5_000);
+  try {
+    return await requestJson<T>(url, { signal: controller.signal });
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
 export function AgentDeviceConsole({
   serverUrl,
   onCaseSaved,
@@ -135,7 +145,9 @@ export function AgentDeviceConsole({
   const [saveCaseOpen, setSaveCaseOpen] = useState(false);
   const [saveCaseName, setSaveCaseName] = useState('');
   const [savingCase, setSavingCase] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const eventListRef = useRef<HTMLDivElement>(null);
+  const followEventsRef = useRef(true);
   const taskActive = Boolean(task && !task.finishedAt);
 
   const api = useCallback(
@@ -156,23 +168,44 @@ export function AgentDeviceConsole({
 
   useEffect(() => {
     if (!task || task.finishedAt) return;
+    let consecutiveFailures = 0;
+    let polling = false;
     const poll = async () => {
+      if (polling) return;
+      polling = true;
       try {
-        const next = await requestJson<TaskView>(api(`/task/${task.id}`));
+        const next = await pollJson<TaskView>(api(`/task/${task.id}`));
+        if (consecutiveFailures >= 5) {
+          message.success('Agent Run status connection restored');
+        }
+        consecutiveFailures = 0;
         setTask(next);
       } catch (error) {
-        message.error(error instanceof Error ? error.message : String(error));
+        consecutiveFailures += 1;
+        if (consecutiveFailures === 1) {
+          message.warning('Agent Run status is temporarily unavailable');
+        }
+        if (consecutiveFailures === 5) {
+          message.warning(
+            'Agent Run status connection is interrupted; recovery continues automatically',
+          );
+        }
+      } finally {
+        polling = false;
       }
     };
-    const timer = window.setInterval(poll, 900);
+    const timer = window.setInterval(poll, 1_200);
     void poll();
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+    };
   }, [api, task?.finishedAt, task?.id]);
 
   useEffect(() => {
+    if (!followEventsRef.current) return;
     eventListRef.current?.scrollTo({
       top: eventListRef.current.scrollHeight,
-      behavior: 'smooth',
+      behavior: 'auto',
     });
   }, [task?.events.length]);
 
@@ -191,6 +224,7 @@ export function AgentDeviceConsole({
         status: 'running',
         events: [],
       });
+      followEventsRef.current = true;
       setPrompt('');
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
@@ -198,9 +232,20 @@ export function AgentDeviceConsole({
   }, [api, prompt, taskActive]);
 
   const cancelTask = useCallback(async () => {
-    if (!task) return;
-    await requestJson(api(`/task/${task.id}/cancel`), { method: 'POST' });
-  }, [api, task]);
+    if (!task || cancelling) return;
+    setCancelling(true);
+    try {
+      setTask(
+        await requestJson<TaskView>(api(`/task/${task.id}/cancel`), {
+          method: 'POST',
+        }),
+      );
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCancelling(false);
+    }
+  }, [api, cancelling, task]);
 
   const saveTaskAsCase = useCallback(async () => {
     if (!task || !saveCaseName.trim()) return;
@@ -261,7 +306,16 @@ export function AgentDeviceConsole({
     <div className="agent-device-console">
       <div className="agent-device-run-title">Agent Run</div>
       <div className="agent-device-run-view">
-        <div className="agent-device-task-log" ref={eventListRef}>
+        <div
+          className="agent-device-task-log"
+          ref={eventListRef}
+          onScroll={(event) => {
+            const element = event.currentTarget;
+            followEventsRef.current =
+              element.scrollHeight - element.scrollTop - element.clientHeight <
+              48;
+          }}
+        >
           {!task ? (
             <div className="agent-device-empty">
               <CodeOutlined />
@@ -439,8 +493,8 @@ export function AgentDeviceConsole({
             <Button
               danger
               icon={<StopOutlined />}
-              disabled={task?.status !== 'running'}
-              loading={task?.status !== 'running'}
+              disabled={cancelling || task?.status !== 'running'}
+              loading={cancelling || task?.status !== 'running'}
               onClick={() => void cancelTask()}
             />
           ) : (

@@ -8,6 +8,11 @@ import { getDebug } from '@midscene/shared/logger';
 import type { Application, Request, Response } from 'express';
 import express from 'express';
 import { AgentDevicePlannerStore } from './agent-device-planner-store';
+import {
+  interactionResultChanged,
+  interactionTargetError,
+  normalizeAgentDecision,
+} from './agent-device-runtime-policy';
 import { normalizeAgentScrollAmount } from './agent-device-scroll-policy';
 
 export type AndroidAutomationMode = 'midscene' | 'agent-device';
@@ -34,6 +39,9 @@ interface AgentTask {
   summary?: string;
   error?: string;
   cancelRequested: boolean;
+  cancelController: AbortController;
+  eventSequence: number;
+  sessionInterrupted?: boolean;
   events: AgentTaskEvent[];
   artifacts?: AgentTaskArtifacts;
 }
@@ -115,6 +123,7 @@ interface AgentDecision {
     | 'scroll'
     | 'visual-inspect'
     | 'network-status'
+    | 'alert'
     | 'keyboard'
     | 'back'
     | 'home'
@@ -144,18 +153,48 @@ interface VisualInspection {
   confidence: number;
 }
 
+interface TaskSnapshot {
+  text: string;
+  accessibilityAvailable: boolean;
+}
+
 type ControllerOptions = {
   getDeviceId(): string | undefined;
   isMidsceneBusy(): boolean;
 };
 
 const MAX_AGENT_STEPS = 30;
-const MAX_EVENT_COUNT = 200;
+const MAX_EVENT_COUNT = 60;
+const MAX_EVENT_DATA_LENGTH = 4_000;
+const MAX_UNCHANGED_ACTIONS = 6;
+const STALL_RECOVERY_AFTER = 2;
+const TASK_OPERATION_TIMEOUT_MS = 60_000;
 const warnAgentDevice = getDebug('android:agent-device', { console: true });
 const execFileAsync = promisify(execFile);
 
+class TaskCancelledError extends Error {
+  constructor() {
+    super('Cancelled by user');
+    this.name = 'TaskCancelledError';
+  }
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function boundedEventData(data: unknown): unknown {
+  if (data === undefined) return undefined;
+  try {
+    const serialized = JSON.stringify(data);
+    if (serialized.length <= MAX_EVENT_DATA_LENGTH) return data;
+    return {
+      truncated: true,
+      preview: serialized.slice(0, MAX_EVENT_DATA_LENGTH),
+    };
+  } catch {
+    return { unavailable: 'Event data could not be serialized' };
+  }
 }
 
 function claimedSessionFromError(error: unknown): string | undefined {
@@ -204,6 +243,7 @@ export class AgentDeviceController {
   private sessionDeviceId?: string;
   private sessionReady = false;
   private helperReady = false;
+  private sessionEpoch = 0;
   private latestRefsGeneration?: number;
   private latestSnapshotNodes = new Map<string, SnapshotNode>();
   private operationQueue: Promise<unknown> = Promise.resolve();
@@ -303,12 +343,15 @@ export class AgentDeviceController {
       res.json(this.taskView(task));
     });
 
-    app.post('/agent-device/task/:id/cancel', (req: Request, res: Response) => {
-      const task = this.tasks.get(req.params.id);
-      if (!task) return res.status(404).json({ error: 'Task not found' });
-      task.cancelRequested = true;
-      res.json({ ok: true });
-    });
+    app.post(
+      '/agent-device/task/:id/cancel',
+      async (req: Request, res: Response) => {
+        const task = this.tasks.get(req.params.id);
+        if (!task) return res.status(404).json({ error: 'Task not found' });
+        await this.requestTaskCancellation(task);
+        res.json(this.taskView(task));
+      },
+    );
 
     app.post(
       '/agent-device/task/:id/save-case',
@@ -405,7 +448,7 @@ export class AgentDeviceController {
 
     app.post(
       '/agent-device/planner/runs/:id/cancel',
-      (req: Request, res: Response) => {
+      async (req: Request, res: Response) => {
         const run = this.plannerRuns.get(req.params.id);
         if (!run) {
           return res.status(404).json({ error: 'Planner run not found' });
@@ -413,7 +456,7 @@ export class AgentDeviceController {
         if (run.status !== 'running') return res.json({ ok: true });
         run.cancelRequested = true;
         if (this.activePlannerTask) {
-          this.activePlannerTask.cancelRequested = true;
+          await this.requestTaskCancellation(this.activePlannerTask);
         }
         res.json({ ok: true });
       },
@@ -421,9 +464,11 @@ export class AgentDeviceController {
   }
 
   async close(): Promise<void> {
-    if (this.activeTask) this.activeTask.cancelRequested = true;
+    if (this.activeTask) await this.requestTaskCancellation(this.activeTask);
     if (this.activePlannerRun) this.activePlannerRun.cancelRequested = true;
-    if (this.activePlannerTask) this.activePlannerTask.cancelRequested = true;
+    if (this.activePlannerTask) {
+      await this.requestTaskCancellation(this.activePlannerTask);
+    }
     await this.closeSession();
     this.mode = 'midscene';
   }
@@ -530,8 +575,13 @@ export class AgentDeviceController {
 
     const client = await this.client();
     const session = safeSessionName(deviceId);
+    const sessionEpoch = this.sessionEpoch;
     try {
       await this.openSession(client, deviceId);
+      if (sessionEpoch !== this.sessionEpoch) {
+        await client.sessions.close({ session }).catch(() => undefined);
+        throw new Error('Agent Device session initialization was interrupted');
+      }
       this.sessionDeviceId = deviceId;
       this.sessionReady = true;
       try {
@@ -610,12 +660,19 @@ export class AgentDeviceController {
   }
 
   private async closeSession(): Promise<void> {
+    this.sessionEpoch += 1;
     if (!this.sessionDeviceId) {
       this.sessionReady = false;
       this.helperReady = false;
       return;
     }
-    const session = safeSessionName(this.sessionDeviceId);
+    const sessionDeviceId = this.sessionDeviceId;
+    const session = safeSessionName(sessionDeviceId);
+    this.sessionDeviceId = undefined;
+    this.sessionReady = false;
+    this.helperReady = false;
+    this.latestRefsGeneration = undefined;
+    this.latestSnapshotNodes.clear();
     try {
       await (await this.client()).sessions.close({ session });
     } catch (error) {
@@ -623,11 +680,6 @@ export class AgentDeviceController {
         `Failed to close agent-device session ${session}:`,
         error,
       );
-    } finally {
-      this.sessionDeviceId = undefined;
-      this.sessionReady = false;
-      this.helperReady = false;
-      this.latestRefsGeneration = undefined;
     }
   }
 
@@ -641,20 +693,6 @@ export class AgentDeviceController {
     const ref = stringArg(args, 'ref', true);
     if (ref) {
       const normalized = ref.startsWith('@') ? ref : `@${ref}`;
-      const refName = normalized.slice(1).replace(/~s\d+$/, '');
-      const originalNode = this.latestSnapshotNodes.get(refName);
-      if (
-        originalNode &&
-        originalNode.hittable !== true &&
-        originalNode.rect &&
-        originalNode.rect.width > 0 &&
-        originalNode.rect.height > 0
-      ) {
-        return {
-          x: Math.round(originalNode.rect.x + originalNode.rect.width / 2),
-          y: Math.round(originalNode.rect.y + originalNode.rect.height / 2),
-        };
-      }
       const pinned =
         this.latestRefsGeneration && !normalized.includes('~s')
           ? `${normalized}~s${this.latestRefsGeneration}`
@@ -712,14 +750,12 @@ export class AgentDeviceController {
         return client.interactions.click({
           ...base,
           ...this.interactionTarget(args),
-          settle: true,
           verify: true,
         } as never);
       case 'press':
         return client.interactions.press({
           ...base,
           ...this.interactionTarget(args),
-          settle: true,
           verify: true,
         } as never);
       case 'longpress':
@@ -728,15 +764,12 @@ export class AgentDeviceController {
           ...this.interactionTarget(args),
           durationMs:
             typeof args.durationMs === 'number' ? args.durationMs : undefined,
-          settle: true,
         } as never);
       case 'fill':
         return client.interactions.fill({
           ...base,
           ...this.interactionTarget(args),
           text: stringArg(args, 'text')!,
-          settle: true,
-          verify: true,
         } as never);
       case 'type':
         return client.interactions.type({
@@ -744,36 +777,34 @@ export class AgentDeviceController {
           text: stringArg(args, 'text')!,
         } as never);
       case 'swipe':
-        try {
-          return await client.interactions.swipe({
-            ...base,
-            from: { x: numberArg(args, 'fromX'), y: numberArg(args, 'fromY') },
-            to: { x: numberArg(args, 'toX'), y: numberArg(args, 'toY') },
-          } as never);
-        } catch (error) {
-          if (!this.isViewportUnavailable(error)) throw error;
-          return this.adbSwipe(
-            { x: numberArg(args, 'fromX'), y: numberArg(args, 'fromY') },
-            { x: numberArg(args, 'toX'), y: numberArg(args, 'toY') },
-          );
-        }
+        return client.interactions.swipe({
+          ...base,
+          from: { x: numberArg(args, 'fromX'), y: numberArg(args, 'fromY') },
+          to: { x: numberArg(args, 'toX'), y: numberArg(args, 'toY') },
+        } as never);
       case 'scroll': {
         const direction = stringArg(args, 'direction')!;
         const amount = normalizeAgentScrollAmount(args.amount);
-        try {
-          return await client.interactions.scroll({
-            ...base,
-            ...this.optionalInteractionTarget(args),
-            direction,
-            amount,
-          } as never);
-        } catch (error) {
-          if (!this.isViewportUnavailable(error)) throw error;
-          return this.adbScroll(direction, amount);
-        }
+        return client.interactions.scroll({
+          ...base,
+          ...this.optionalInteractionTarget(args),
+          direction,
+          amount,
+        } as never);
       }
       case 'network-status':
         return this.androidNetworkStatus();
+      case 'alert':
+        return client.command.alert({
+          ...base,
+          action: (stringArg(args, 'action', true) || 'get') as
+            | 'get'
+            | 'wait'
+            | 'accept'
+            | 'dismiss',
+          timeoutMs:
+            typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+        });
       case 'visual-inspect':
         return this.visualInspect(
           stringArg(args, 'question', true) ||
@@ -1045,12 +1076,6 @@ export class AgentDeviceController {
     }
   }
 
-  private isViewportUnavailable(error: unknown): boolean {
-    return errorMessage(error).includes(
-      'Active application interaction viewport is unavailable',
-    );
-  }
-
   private isNonApplicationWindowError(error: unknown): boolean {
     return errorMessage(error).includes(
       'Android snapshot helper returned only non-application windows',
@@ -1124,7 +1149,11 @@ export class AgentDeviceController {
       execFile(
         adbPath,
         ['-s', this.deviceId(), 'exec-out', 'screencap', '-p'],
-        { encoding: 'buffer', maxBuffer: 20 * 1024 * 1024 },
+        {
+          encoding: 'buffer',
+          maxBuffer: 20 * 1024 * 1024,
+          timeout: 15_000,
+        },
         (error, output) => {
           if (error) {
             reject(error);
@@ -1183,85 +1212,11 @@ Return one JSON object only:
     return response.content;
   }
 
-  private async adbScroll(
-    direction: string,
-    requestedAmount: unknown,
-  ): Promise<Record<string, unknown>> {
-    const { width, height } = await this.androidViewport();
-    const horizontal = direction === 'left' || direction === 'right';
-    const dimension = horizontal ? width : height;
-    const amount =
-      typeof requestedAmount === 'number' && requestedAmount > 0
-        ? requestedAmount <= 1
-          ? dimension * requestedAmount
-          : requestedAmount
-        : dimension * 0.6;
-    const distance = Math.round(Math.min(dimension * 0.75, amount));
-    const center = { x: Math.round(width / 2), y: Math.round(height / 2) };
-    const half = Math.round(distance / 2);
-    const points: Record<
-      string,
-      { from: { x: number; y: number }; to: { x: number; y: number } }
-    > = {
-      down: {
-        from: { x: center.x, y: center.y + half },
-        to: { x: center.x, y: center.y - half },
-      },
-      up: {
-        from: { x: center.x, y: center.y - half },
-        to: { x: center.x, y: center.y + half },
-      },
-      right: {
-        from: { x: center.x + half, y: center.y },
-        to: { x: center.x - half, y: center.y },
-      },
-      left: {
-        from: { x: center.x - half, y: center.y },
-        to: { x: center.x + half, y: center.y },
-      },
-    };
-    const gesture = points[direction];
-    if (!gesture) {
-      throw new Error('direction must be up, down, left, or right');
-    }
-    return this.adbSwipe(gesture.from, gesture.to, { direction, distance });
-  }
-
-  private async androidViewport(): Promise<{ width: number; height: number }> {
-    const { stdout } = await this.adb(['shell', 'wm', 'size']);
-    const sizes = Array.from(stdout.matchAll(/(\d+)x(\d+)/g));
-    const match = sizes.at(-1);
-    if (!match)
-      throw new Error(`Unable to parse Android display size: ${stdout}`);
-    return { width: Number(match[1]), height: Number(match[2]) };
-  }
-
-  private async adbSwipe(
-    from: { x: number; y: number },
-    to: { x: number; y: number },
-    details: Record<string, unknown> = {},
-  ): Promise<Record<string, unknown>> {
-    warnAgentDevice(
-      'Agent Device viewport unavailable; using Android input swipe fallback',
-    );
-    await this.adb([
-      'shell',
-      'input',
-      'swipe',
-      String(Math.round(from.x)),
-      String(Math.round(from.y)),
-      String(Math.round(to.x)),
-      String(Math.round(to.y)),
-      '400',
-    ]);
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    return { fallback: 'adb-input-swipe', from, to, ...details };
-  }
-
   private adb(args: string[]) {
     const adbPath = process.env.MIDSCENE_ADB_PATH || 'adb';
     return execFileAsync(adbPath, ['-s', this.deviceId(), ...args], {
       maxBuffer: 1024 * 1024,
+      timeout: 15_000,
     });
   }
 
@@ -1269,12 +1224,22 @@ Return one JSON object only:
     if (this.activeTask || this.activePlannerRun) {
       throw new Error('Another Agent Device task or test suite is running');
     }
-    const task: AgentTask = {
+    const task = this.createTask(prompt);
+    this.tasks.set(task.id, task);
+    this.activeTask = task;
+    void this.serialized(() => this.runTask(task));
+    return task;
+  }
+
+  private createTask(prompt: string): AgentTask {
+    return {
       id: `ad-task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       prompt,
       status: 'running',
       startedAt: Date.now(),
       cancelRequested: false,
+      cancelController: new AbortController(),
+      eventSequence: 0,
       events: [],
       artifacts: {
         videoUrls: [],
@@ -1282,10 +1247,6 @@ Return one JSON object only:
         warnings: [],
       },
     };
-    this.tasks.set(task.id, task);
-    this.activeTask = task;
-    void this.serialized(() => this.runTask(task));
-    return task;
   }
 
   private addEvent(
@@ -1294,14 +1255,77 @@ Return one JSON object only:
     message: string,
     data?: unknown,
   ): void {
+    const previous = task.events.at(-1);
+    if (
+      previous &&
+      previous.kind === kind &&
+      previous.message === message &&
+      (kind === 'error' || kind === 'status')
+    ) {
+      previous.at = Date.now();
+      previous.data = data;
+      return;
+    }
     task.events.push({
-      id: `${task.id}-${task.events.length + 1}`,
+      id: `${task.id}-${++task.eventSequence}`,
       at: Date.now(),
       kind,
       message,
-      data,
+      data: boundedEventData(data),
     });
     if (task.events.length > MAX_EVENT_COUNT) task.events.shift();
+  }
+
+  private async requestTaskCancellation(task: AgentTask): Promise<void> {
+    if (task.finishedAt || task.cancelRequested) return;
+    task.cancelRequested = true;
+    task.status = 'cancelled';
+    task.summary = 'Cancelling and releasing the Agent Device session...';
+    task.sessionInterrupted = true;
+    task.cancelController.abort();
+    this.addEvent(task, 'status', 'Cancellation requested');
+    await Promise.race([
+      this.closeSession(),
+      new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+    ]);
+  }
+
+  private async taskOperation<T>(
+    task: AgentTask,
+    label: string,
+    operation: () => Promise<T>,
+    timeoutMs = TASK_OPERATION_TIMEOUT_MS,
+  ): Promise<T> {
+    if (task.cancelRequested || task.cancelController.signal.aborted) {
+      throw new TaskCancelledError();
+    }
+
+    const operationPromise = Promise.resolve().then(operation);
+    operationPromise.catch(() => undefined);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let onCancel: (() => void) | undefined;
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      onCancel = () => reject(new TaskCancelledError());
+      task.cancelController.signal.addEventListener('abort', onCancel, {
+        once: true,
+      });
+    });
+    const timedOut = new Promise<never>((_resolve, reject) => {
+      timeout = setTimeout(() => {
+        task.sessionInterrupted = true;
+        void this.closeSession();
+        reject(new Error(`${label} timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+    });
+
+    try {
+      return await Promise.race([operationPromise, cancelled, timedOut]);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+      if (onCancel) {
+        task.cancelController.signal.removeEventListener('abort', onCancel);
+      }
+    }
   }
 
   private async runTask(task: AgentTask): Promise<void> {
@@ -1312,12 +1336,23 @@ Return one JSON object only:
     }> = [];
     let previousSnapshot = '';
     let unchangedSnapshots = 0;
-    const attemptedStateActions = new Set<string>();
+    const attemptedStateActions = new Map<string, number>();
+    let compareAfterMutation = false;
+    let lastMutationResult: unknown;
+    let recoveryContext = '';
     let recordingStarted = false;
+    let invalidDecisions = 0;
 
     try {
-      await this.beginTaskSession(task);
-      recordingStarted = await this.startTaskEvidence(task);
+      await this.taskOperation(task, 'Agent Device session startup', () =>
+        this.beginTaskSession(task),
+      );
+      recordingStarted = await this.taskOperation(
+        task,
+        'Screen recording startup',
+        () => this.startTaskEvidence(task),
+        30_000,
+      );
       for (let step = 1; step <= MAX_AGENT_STEPS; step++) {
         if (task.cancelRequested) {
           task.status = 'cancelled';
@@ -1325,36 +1360,57 @@ Return one JSON object only:
           return;
         }
 
-        let snapshot: { text: string };
-        try {
-          snapshot = (await this.executeCommand('snapshot', {
-            interactiveOnly: true,
-          })) as { text: string };
-        } catch (error) {
-          if (!this.isNonApplicationWindowError(error)) throw error;
-          const visualResult = await this.executeCommand('visual-inspect', {
-            question: task.prompt,
-          });
-          snapshot = {
-            text: `The Android accessibility helper cannot inspect this system-only window. A screenshot vision inspection returned:\n${JSON.stringify(visualResult, null, 2)}`,
-          };
+        let snapshot = await this.captureTaskSnapshot(task);
+        let snapshotFingerprint = snapshot.text.replace(/~s\d+/g, '~s#');
+        const verifiedMutationChange =
+          interactionResultChanged(lastMutationResult);
+        if (
+          compareAfterMutation &&
+          snapshotFingerprint === previousSnapshot &&
+          verifiedMutationChange !== true &&
+          snapshot.accessibilityAvailable
+        ) {
+          await this.taskOperation(
+            task,
+            'Fresh snapshot pause',
+            () => new Promise<void>((resolve) => setTimeout(resolve, 350)),
+          );
+          const freshSnapshot = await this.captureTaskSnapshot(task);
+          const freshFingerprint = freshSnapshot.text.replace(/~s\d+/g, '~s#');
+          if (freshFingerprint === previousSnapshot) {
+            unchangedSnapshots += 1;
+          } else {
+            snapshot = freshSnapshot;
+            snapshotFingerprint = freshFingerprint;
+            unchangedSnapshots = 0;
+            recoveryContext = '';
+          }
+        } else if (compareAfterMutation) {
+          unchangedSnapshots = 0;
+          recoveryContext = '';
+        }
+        compareAfterMutation = false;
+        previousSnapshot = snapshotFingerprint;
+
+        if (
+          unchangedSnapshots === STALL_RECOVERY_AFTER ||
+          unchangedSnapshots === MAX_UNCHANGED_ACTIONS - 1
+        ) {
+          const lastAction = history.at(-1);
+          const visualResult = await this.taskOperation(
+            task,
+            'Stalled UI visual recovery',
+            () =>
+              this.visualInspect(
+                `The Android accessibility tree has not changed after ${unchangedSnapshots} actions. Goal: ${task.prompt}. Last attempted action: ${lastAction ? this.actionDescription(lastAction.command, (lastAction.args || {}) as Record<string, unknown>) : 'unknown'}. Determine whether the goal or last action visibly succeeded, and identify a different visible next control or recovery action if it did not.`,
+              ),
+          );
+          recoveryContext = `Screenshot recovery after an unchanged accessibility tree:\n${JSON.stringify(visualResult, null, 2)}`;
           this.addEvent(
             task,
             'observation',
-            'System UI is not accessibility-readable; inspected the visible screen with vision',
+            'Accessibility tree stayed unchanged; used screenshot vision before deciding the next action',
             visualResult,
-          );
-        }
-        const snapshotFingerprint = snapshot.text.replace(/~s\d+/g, '~s#');
-        if (history.length > 0 && snapshotFingerprint === previousSnapshot) {
-          unchangedSnapshots += 1;
-        } else {
-          unchangedSnapshots = 0;
-        }
-        previousSnapshot = snapshotFingerprint;
-        if (unchangedSnapshots >= 3) {
-          throw new Error(
-            `Stopped after ${unchangedSnapshots} actions produced no accessibility-tree change. Last action: ${history.at(-1)?.command || 'unknown'}`,
           );
         }
         this.addEvent(
@@ -1366,12 +1422,16 @@ Return one JSON object only:
           },
         );
 
-        const decision = await this.decide(
-          task.prompt,
-          snapshot.text,
-          history,
-          step,
-          unchangedSnapshots,
+        const decision = normalizeAgentDecision(
+          await this.taskOperation(task, 'Agent planning', () =>
+            this.decide(
+              task.prompt,
+              [snapshot.text, recoveryContext].filter(Boolean).join('\n\n'),
+              history,
+              step,
+              unchangedSnapshots,
+            ),
+          ),
         );
         if (decision.thought) {
           this.addEvent(task, 'reasoning', decision.thought);
@@ -1389,38 +1449,159 @@ Return one JSON object only:
           );
         }
 
+        if (unchangedSnapshots >= MAX_UNCHANGED_ACTIONS) {
+          throw new Error(
+            `The visible UI did not respond after ${unchangedSnapshots} different recovery attempts. The task was stopped cleanly to prevent an action loop.`,
+          );
+        }
+
         const args = decision.args || {};
+        const targetError = interactionTargetError(decision.command, args);
+        if (targetError) {
+          invalidDecisions += 1;
+          recoveryContext = `The previous proposed action was not executed: ${targetError}. Choose a valid current @ref or semantic selector, or use the dedicated home/back/keyboard command.`;
+          history.push({
+            command: 'invalid-action',
+            args: { proposedCommand: decision.command, ...args },
+            result: targetError,
+          });
+          if (history.length > 8) history.shift();
+          this.addEvent(
+            task,
+            'observation',
+            'Blocked a malformed action and asked the agent to replan',
+            { command: decision.command, args, reason: targetError },
+          );
+          if (invalidDecisions >= 3) {
+            throw new Error(
+              'The agent produced three malformed actions and the run was stopped cleanly',
+            );
+          }
+          continue;
+        }
+        invalidDecisions = 0;
         const stateActionKey = this.stateActionKey(
           snapshotFingerprint,
           decision.command,
           args,
         );
-        if (stateActionKey && attemptedStateActions.has(stateActionKey)) {
-          throw new Error(
-            `Stopped before repeating the same action on the same UI state: ${this.actionDescription(decision.command, args)}`,
+        const previousAttempts = stateActionKey
+          ? attemptedStateActions.get(stateActionKey) || 0
+          : 0;
+        if (stateActionKey && previousAttempts > 0) {
+          const visualResult = await this.taskOperation(
+            task,
+            'Repeated action visual recovery',
+            () =>
+              this.visualInspect(
+                `The agent wants to repeat ${this.actionDescription(decision.command, args)} on an unchanged Android screen while pursuing: ${task.prompt}. Check whether the previous action actually succeeded visually. If not, identify a different visible target or recovery action.`,
+              ),
           );
+          attemptedStateActions.set(stateActionKey, previousAttempts + 1);
+          recoveryContext = `The repeated action was blocked. Screenshot inspection:\n${JSON.stringify(visualResult, null, 2)}\nChoose a different action, or finish if the visible evidence proves the goal.`;
+          this.addEvent(
+            task,
+            'observation',
+            'Blocked a repeated action on the same accessibility state and inspected the screen visually',
+            visualResult,
+          );
+          history.push({
+            command: 'blocked-repeat',
+            args: { attemptedCommand: decision.command, ...args },
+            result: visualResult,
+          });
+          if (history.length > 8) history.shift();
+          if (previousAttempts >= 2) {
+            throw new Error(
+              'The agent selected the same ineffective action three times. The task was stopped cleanly after visual recovery could not find progress.',
+            );
+          }
+          continue;
         }
-        if (stateActionKey) attemptedStateActions.add(stateActionKey);
+        if (stateActionKey) attemptedStateActions.set(stateActionKey, 1);
         this.addEvent(task, 'action', decision.command, args);
-        const result = await this.executeTaskAction(
+        const result = await this.taskOperation(
           task,
-          decision.command,
-          args,
+          `${decision.command} action`,
+          () => this.executeTaskAction(task, decision.command, args),
         );
         history.push({ command: decision.command, args, result });
         if (history.length > 8) history.shift();
+        compareAfterMutation = this.actionMayMutate(decision.command, args);
+        lastMutationResult = result;
         this.addEvent(task, 'result', `${decision.command} completed`, result);
       }
       throw new Error(`Maximum step count (${MAX_AGENT_STEPS}) reached`);
     } catch (error) {
-      task.status = task.cancelRequested ? 'cancelled' : 'failed';
-      task.error = errorMessage(error);
-      this.addEvent(task, 'error', task.error);
+      const cancelled =
+        task.cancelRequested || error instanceof TaskCancelledError;
+      const completionMessage = cancelled
+        ? 'Cancelled by user'
+        : errorMessage(error);
+      task.status = cancelled ? 'cancelled' : 'failed';
+      task.summary = cancelled ? completionMessage : task.summary;
+      task.error = cancelled ? undefined : completionMessage;
+      this.addEvent(task, cancelled ? 'status' : 'error', completionMessage);
     } finally {
+      if (task.status === 'failed') {
+        this.addEvent(
+          task,
+          'status',
+          'The failed run is being isolated so the next run can start with a fresh Agent Device session',
+        );
+      }
       await this.finishTaskEvidence(task, recordingStarted);
+      if (task.status === 'failed') await this.closeSession();
       task.finishedAt = Date.now();
       if (this.activeTask?.id === task.id) this.activeTask = undefined;
     }
+  }
+
+  private async captureTaskSnapshot(task: AgentTask): Promise<TaskSnapshot> {
+    try {
+      const snapshot = (await this.taskOperation(
+        task,
+        'Accessibility snapshot',
+        () => this.executeCommand('snapshot', { interactiveOnly: true }),
+      )) as { text: string };
+      return { text: snapshot.text, accessibilityAvailable: true };
+    } catch (error) {
+      if (!this.isNonApplicationWindowError(error)) throw error;
+      const visualResult = await this.taskOperation(
+        task,
+        'Screenshot vision inspection',
+        () =>
+          this.executeCommand('visual-inspect', {
+            question: task.prompt,
+          }),
+      );
+      this.addEvent(
+        task,
+        'observation',
+        'System UI is not accessibility-readable; inspected the visible screen with vision',
+        visualResult,
+      );
+      return {
+        text: `The Android accessibility helper cannot inspect this system-only window. A screenshot vision inspection returned:\n${JSON.stringify(visualResult, null, 2)}`,
+        accessibilityAvailable: false,
+      };
+    }
+  }
+
+  private actionMayMutate(
+    command: AgentDecision['command'],
+    args: Record<string, unknown>,
+  ): boolean {
+    if (['visual-inspect', 'network-status', 'wait'].includes(command)) {
+      return false;
+    }
+    if (
+      command === 'alert' &&
+      (!args.action || args.action === 'get' || args.action === 'wait')
+    ) {
+      return false;
+    }
+    return true;
   }
 
   private async beginTaskSession(task: AgentTask): Promise<void> {
@@ -1544,7 +1725,7 @@ Return JSON only:
       1_000,
       3_600_000,
     );
-    const retries = this.boundedInteger(body.retries, 0, 0, 3);
+    const retries = this.boundedInteger(body.retries, 1, 0, 3);
     const cases: PlannerExecutableCase[] =
       inlineCases.length > 0
         ? inlineCases
@@ -1695,26 +1876,18 @@ Return JSON only:
 
     for (let attempt = 1; attempt <= run.options.retries + 1; attempt++) {
       if (run.cancelRequested) break;
-      const task: AgentTask = {
-        id: `ad-task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        prompt: testCase.prompt,
-        status: 'running',
-        startedAt: Date.now(),
-        cancelRequested: false,
-        events: [],
-        artifacts: { videoUrls: [], screenshotUrls: [], warnings: [] },
-      };
+      const task = this.createTask(testCase.prompt);
       this.tasks.set(task.id, task);
       this.activePlannerTask = task;
       let timedOut = false;
       const timeout = setTimeout(() => {
         timedOut = true;
-        task.cancelRequested = true;
         this.addEvent(
           task,
           'error',
           `Case exceeded its ${run.options.timeoutMs} ms timeout`,
         );
+        void this.requestTaskCancellation(task);
       }, run.options.timeoutMs);
       try {
         await this.runTask(task);
@@ -1734,6 +1907,9 @@ Return JSON only:
         attempt,
         message: task.error || task.summary || task.status,
       });
+      if (attempt <= run.options.retries && !run.cancelRequested) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
     }
 
     if (!finalTask) {
@@ -1861,20 +2037,25 @@ Return JSON only:
         hideTouches: false,
         noRecord: true,
       });
+      if (task.cancelRequested) return false;
       recordingStarted = true;
       this.addEvent(task, 'status', 'Screen recording started');
     } catch (error) {
+      if (task.cancelRequested) return false;
       this.addArtifactWarning(
         task,
         `Screen recording unavailable: ${errorMessage(error)}`,
       );
     }
 
+    if (task.cancelRequested) return recordingStarted;
     try {
       const fileName = 'start.png';
       await this.adbScreenshotFile(path.join(dir, fileName));
+      if (task.cancelRequested) return recordingStarted;
       task.artifacts?.screenshotUrls.push(this.taskArtifactUrl(task, fileName));
     } catch (error) {
+      if (task.cancelRequested) return recordingStarted;
       this.addArtifactWarning(
         task,
         `Start screenshot unavailable: ${errorMessage(error)}`,
@@ -1899,9 +2080,20 @@ Return JSON only:
       );
     }
 
-    if (recordingStarted) {
+    if (recordingStarted && task.sessionInterrupted) {
+      this.addArtifactWarning(
+        task,
+        'Screen recording was interrupted when the Agent Device session was released.',
+      );
+    } else if (recordingStarted) {
       try {
-        await this.executeCommand('record', { action: 'stop', noRecord: true });
+        await this.taskOperation(
+          task,
+          'Screen recording finalization',
+          () =>
+            this.executeCommand('record', { action: 'stop', noRecord: true }),
+          15_000,
+        );
       } catch (error) {
         this.addArtifactWarning(
           task,
@@ -1992,6 +2184,39 @@ Return JSON only:
     return `${command} ${JSON.stringify(args)}`;
   }
 
+  private planningHistory(
+    history: Array<{ command: string; args?: unknown; result?: unknown }>,
+  ): Array<{ command: string; args?: unknown; outcome?: unknown }> {
+    return history.slice(-6).map((item) => {
+      const result =
+        item.result && typeof item.result === 'object'
+          ? (item.result as Record<string, unknown>)
+          : undefined;
+      const evidence =
+        result?.evidence && typeof result.evidence === 'object'
+          ? (result.evidence as Record<string, unknown>)
+          : undefined;
+      const visualResult =
+        result?.visualResult && typeof result.visualResult === 'object'
+          ? (result.visualResult as Record<string, unknown>)
+          : undefined;
+      const outcome =
+        typeof item.result === 'string'
+          ? item.result
+          : visualResult?.answer ||
+            result?.actionOutcome ||
+            result?.message ||
+            (typeof evidence?.changedFromBefore === 'boolean'
+              ? { changedFromBefore: evidence.changedFromBefore }
+              : undefined);
+      return {
+        command: item.command,
+        args: item.args,
+        ...(outcome === undefined ? {} : { outcome }),
+      };
+    });
+  }
+
   private async decide(
     goal: string,
     snapshot: string,
@@ -2010,14 +2235,16 @@ Use visual-inspect when the goal requires verifying what is visibly rendered, in
 
 Scroll in small increments so nearby controls are not skipped. Use amount 0.2 to 0.3 and include the scrollable container ref when one is available. Inspect the new snapshot before deciding whether another scroll is needed; do not immediately reverse direction after one scroll merely because the target is still not visible.
 
-Return one JSON object only:
-{"thought":"short reason","command":"click|press|longpress|fill|type|scroll|visual-inspect|network-status|keyboard|back|home|wait|done|fail","args":{},"summary":"only for done/fail"}
+For Android runtime permission prompts and native blocking dialogs, use alert with action get, wait, accept, or dismiss instead of guessing a coordinate. After any UI mutation, use only refs from the newest snapshot.
 
-Target args: {"ref":"@e1~s2"} or {"selector":"role=button label=Settings"}; coordinates only when accessibility has no target. fill also needs text. type needs text. scroll needs direction (up/down/left/right), the scrollable ref when available, and optional amount between 0.2 and 0.3. visual-inspect needs question. network-status takes no args. keyboard needs action such as enter, hide, or dismiss. wait uses durationMs. Use done only when the accessibility snapshot or visual-inspect result proves the goal is complete. Treat a visual verdict of uncertain as unproven.`,
+Return one JSON object only:
+{"thought":"short reason","command":"click|press|longpress|fill|type|scroll|visual-inspect|network-status|alert|keyboard|back|home|wait|done|fail","args":{},"summary":"only for done/fail"}
+
+Target args: {"ref":"@e1~s2"} or {"selector":"role=button label=Settings"}; coordinates only when accessibility has no target. Use the dedicated home and back commands for system navigation; never express them as press with a key. fill also needs text. type needs text. scroll needs direction (up/down/left/right), the scrollable ref when available, and optional amount between 0.2 and 0.3. visual-inspect needs question. network-status takes no args. alert needs action and optional timeoutMs. keyboard needs action such as enter, hide, or dismiss. wait uses durationMs. Use done only when the accessibility snapshot or visual-inspect result proves the goal is complete. Treat a visual verdict of uncertain as unproven.`,
         },
         {
           role: 'user',
-          content: `Goal: ${goal}\nStep: ${step}/${MAX_AGENT_STEPS}\nConsecutive actions with no tree change: ${unchangedSnapshots}\nRecent actions: ${JSON.stringify(history).slice(-8000)}\nCurrent accessibility snapshot:\n${snapshot.slice(0, 30000)}`,
+          content: `Goal: ${goal}\nStep: ${step}/${MAX_AGENT_STEPS}\nConsecutive actions with no tree change: ${unchangedSnapshots}\nRecent actions: ${JSON.stringify(this.planningHistory(history)).slice(-4000)}\nCurrent accessibility snapshot:\n${snapshot.slice(0, 24000)}`,
         },
       ],
       modelConfig,
