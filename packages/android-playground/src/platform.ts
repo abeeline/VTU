@@ -15,6 +15,7 @@ import {
   SCRCPY_SERVER_PORT,
 } from '@midscene/shared/constants';
 import { findAvailablePort } from '@midscene/shared/node';
+import { AgentDeviceController } from './agent-device-controller';
 import type ScrcpyServer from './scrcpy-server';
 
 export interface AndroidPlatformOptions {
@@ -58,8 +59,8 @@ export const androidPlaygroundPlatform = definePlaygroundPlatform<
   AndroidPlatformOptions | undefined
 >({
   id: 'android',
-  title: 'Vsion Test Unit Android Playground',
-  description: 'Android playground platform descriptor',
+  title: 'VTU Android Agent Console',
+  description: 'Android agent console platform descriptor',
   async prepare(options) {
     const isPackaged = typeof (process as any).pkg !== 'undefined';
     const staticDir =
@@ -74,6 +75,19 @@ export const androidPlaygroundPlatform = definePlaygroundPlatform<
         : findAvailablePort(SCRCPY_SERVER_PORT),
     ]);
     const scrcpyPort = resolvedScrcpyPort;
+    let currentDeviceId: string | undefined;
+    let playgroundServer:
+      | {
+          hasActiveTask(): boolean;
+          setControlGuard(
+            guard?: (operation: 'execute' | 'interact') => string | undefined,
+          ): void;
+        }
+      | undefined;
+    const agentDeviceController = new AgentDeviceController({
+      getDeviceId: () => currentDeviceId,
+      isMidsceneBusy: () => playgroundServer?.hasActiveTask() === true,
+    });
 
     if (playgroundPort !== PLAYGROUND_SERVER_PORT) {
       console.log(
@@ -90,7 +104,7 @@ export const androidPlaygroundPlatform = definePlaygroundPlatform<
       async getSetupSchema() {
         const { targets, error } = await getAdbTargetsSafe();
         return {
-          title: 'Welcome to\nVsion Test Unit Playground!',
+          title: 'Welcome to\nVTU Agent Console!',
           description:
             'Select an available ADB device to create the current Android Agent',
           primaryActionLabel: 'Create Agent',
@@ -133,6 +147,7 @@ export const androidPlaygroundPlatform = definePlaygroundPlatform<
             'No Android devices found. Connect a device with USB debugging enabled and try again.',
           );
         }
+        currentDeviceId = deviceId;
 
         const connectAgent = async () => {
           const device = new AndroidDevice(deviceId);
@@ -160,11 +175,15 @@ export const androidPlaygroundPlatform = definePlaygroundPlatform<
           },
         };
       },
+      async destroySession() {
+        await agentDeviceController.close();
+        currentDeviceId = undefined;
+      },
     };
 
     return {
       platformId: 'android',
-      title: 'Vsion Test Unit Android Playground',
+      title: 'VTU Android Agent Console',
       sessionManager,
       sidecars: options?.scrcpyServer
         ? [
@@ -185,7 +204,14 @@ export const androidPlaygroundPlatform = definePlaygroundPlatform<
         verbose: false,
         staticPath: staticDir,
         configureServer(server) {
+          playgroundServer = server;
           server.scrcpyPort = scrcpyPort;
+          server.setControlGuard((operation) =>
+            operation === 'interact'
+              ? agentDeviceController.manualControlBlockReason()
+              : agentDeviceController.midsceneBlockReason(),
+          );
+          agentDeviceController.registerRoutes(server.app);
         },
       },
       preview: createScrcpyPreviewDescriptor(

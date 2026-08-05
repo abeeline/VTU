@@ -36,6 +36,15 @@ import { createScrcpyVideoStream } from './scrcpy-stream';
 const { Text } = Typography;
 const SCRCPY_PREVIEW_MAX_SIZE = 800;
 
+function assignRef<T>(ref: React.Ref<T> | undefined, value: T | null) {
+  if (!ref) return;
+  if (typeof ref === 'function') {
+    ref(value);
+    return;
+  }
+  (ref as React.MutableRefObject<T | null>).current = value;
+}
+
 export interface ScrcpyErrorOverlayContext {
   errorMessage: string | null;
   retry: () => void;
@@ -102,6 +111,10 @@ export function ScrcpyPanel({
   );
   const [webCodecsSupported, setWebCodecsSupported] = useState(true);
   const [retryNonce, setRetryNonce] = useState(0);
+  const [intrinsicSize, setIntrinsicSize] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
 
   const statusText = useMemo(
     () => getScrcpyPreviewStatusText(status, waitingStatusMessage),
@@ -131,6 +144,14 @@ export function ScrcpyPanel({
 
     stage.replaceChildren();
   };
+
+  const setCanvasStageNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      canvasStageRef.current = node;
+      assignRef(contentRef, node);
+    },
+    [contentRef],
+  );
 
   const disposeDecoder = () => {
     if (!decoderRef.current) {
@@ -185,6 +206,7 @@ export function ScrcpyPanel({
 
       disposeDecoder();
       clearCanvas();
+      setIntrinsicSize(null);
       onIntrinsicSize?.(null);
     };
 
@@ -284,10 +306,12 @@ export function ScrcpyPanel({
             typeof metadata.height === 'number' &&
             metadata.height > 0
           ) {
-            onIntrinsicSize?.({
+            const nextIntrinsicSize = {
               width: metadata.width,
               height: metadata.height,
-            });
+            };
+            setIntrinsicSize(nextIntrinsicSize);
+            onIntrinsicSize?.(nextIntrinsicSize);
           }
           const codecId = metadata.codec
             ? (metadata.codec as unknown as ScrcpyVideoCodecId)
@@ -383,7 +407,6 @@ export function ScrcpyPanel({
         />
       ) : null}
       <div
-        ref={contentRef}
         style={{
           position: 'relative',
           flex: 1,
@@ -391,20 +414,35 @@ export function ScrcpyPanel({
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          background: '#111827',
-          borderRadius: 8,
+          background: 'transparent',
           overflow: 'hidden',
           ...viewportStyle,
         }}
       >
         <div
-          ref={canvasStageRef}
+          ref={setCanvasStageNode}
           style={{
-            position: 'absolute',
-            inset: 0,
+            position: 'relative',
+            width:
+              intrinsicSize && intrinsicSize.width >= intrinsicSize.height
+                ? '100%'
+                : 'auto',
+            height:
+              intrinsicSize && intrinsicSize.width < intrinsicSize.height
+                ? '100%'
+                : 'auto',
+            maxWidth: '100%',
+            maxHeight: '100%',
+            aspectRatio: intrinsicSize
+              ? `${intrinsicSize.width} / ${intrinsicSize.height}`
+              : undefined,
             display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
+            alignItems: 'stretch',
+            justifyContent: 'stretch',
+            background: '#111827',
+            borderRadius: 8,
+            overflow: 'hidden',
+            boxShadow: '0 12px 32px rgba(15, 23, 42, 0.22)',
           }}
         />
         {status !== 'connected' ? (

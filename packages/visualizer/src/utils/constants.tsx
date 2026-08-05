@@ -54,9 +54,9 @@ export const getWelcomeMessageTemplate = (
 ): Omit<InfoListItem, 'id' | 'timestamp'> => ({
   type: 'system',
   content: `
-      Welcome to Vsion Test Unit Playground!
+      Welcome to VTU Playground!
 
-      This is a panel for experimenting and testing Vsion Test Unit features. You can use natural language instructions to operate the ${targetName}, such as clicking buttons, filling in forms, querying information, etc.
+      This is a panel for experimenting and testing VTU features. You can use natural language instructions to operate the ${targetName}, such as clicking buttons, filling in forms, querying information, etc.
 
       Please enter your instructions in the input box below to start experiencing.
     `,

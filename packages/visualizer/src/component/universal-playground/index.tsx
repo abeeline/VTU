@@ -785,7 +785,7 @@ export function UniversalPlayground({
         {showVersionInfo && branding.version && (
           <div className="version-info-section">
             <span className="version-text">
-              Vsion Test Unit version: {branding.version}
+              VTU version: {branding.version}
             </span>
           </div>
         )}

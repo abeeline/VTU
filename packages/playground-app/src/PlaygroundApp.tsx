@@ -6,9 +6,10 @@ import {
   type UniversalPlaygroundConfig,
   useGlobalPreference,
 } from '@midscene/visualizer';
-import { Layout } from 'antd';
-import { useEffect, useState } from 'react';
+import { Layout, Segmented, message } from 'antd';
+import { useCallback, useEffect, useState } from 'react';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
+import { AgentDeviceConsole } from './AgentDeviceConsole';
 import { DisconnectedPreview } from './DisconnectedPreview';
 import { PlaygroundPreview } from './PlaygroundPreview';
 import { PlaygroundThemeProvider } from './PlaygroundThemeProvider';
@@ -30,6 +31,7 @@ export interface PlaygroundAppProps {
   offlineTitle?: string;
   offlineStatusText?: string;
   pollIntervalMs?: number;
+  enableAgentDevice?: boolean;
 }
 
 export function PlaygroundApp({
@@ -39,11 +41,18 @@ export function PlaygroundApp({
   defaultDeviceType = 'web',
   branding,
   playgroundConfig,
-  offlineTitle = 'Vsion Test Unit Playground',
+  offlineTitle = 'VTU Playground',
   offlineStatusText = 'Server offline...',
   pollIntervalMs = 5000,
+  enableAgentDevice = false,
 }: PlaygroundAppProps) {
   const [isNarrowScreen, setIsNarrowScreen] = useState(false);
+  const [automationMode, setAutomationMode] = useState<
+    'midscene' | 'agent-device'
+  >('midscene');
+  const [modeSwitching, setModeSwitching] = useState(false);
+  const [agentDeviceBusy, setAgentDeviceBusy] = useState(false);
+  const [agentPlannerRefreshToken, setAgentPlannerRefreshToken] = useState(0);
   const { darkModeEnabled } = useGlobalPreference();
 
   useEffect(() => {
@@ -59,6 +68,50 @@ export function PlaygroundApp({
     countdownSeconds: playgroundConfig?.executionUx?.countdownSeconds,
     pollIntervalMs,
   });
+
+  const refreshAutomationMode = useCallback(async () => {
+    if (!enableAgentDevice || !controller.state.serverOnline) return;
+    try {
+      const response = await fetch(`${serverUrl}/agent-device/status`);
+      const payload = await response.json();
+      if (response.ok && payload?.mode) {
+        setAutomationMode(payload.mode);
+        setAgentDeviceBusy(Boolean(payload.busy));
+      }
+    } catch {
+      // The regular server poll owns connectivity feedback.
+    }
+  }, [controller.state.serverOnline, enableAgentDevice, serverUrl]);
+
+  useEffect(() => {
+    void refreshAutomationMode();
+    const timer = window.setInterval(refreshAutomationMode, 3000);
+    return () => window.clearInterval(timer);
+  }, [refreshAutomationMode]);
+
+  const switchAutomationMode = useCallback(
+    async (mode: string | number) => {
+      if (mode !== 'midscene' && mode !== 'agent-device') return;
+      setModeSwitching(true);
+      try {
+        const response = await fetch(`${serverUrl}/agent-device/mode`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode }),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload?.error) {
+          throw new Error(payload?.error || 'Failed to switch automation mode');
+        }
+        setAutomationMode(mode);
+      } catch (error) {
+        message.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setModeSwitching(false);
+      }
+    },
+    [serverUrl],
+  );
 
   useEffect(() => {
     const handleResize = () => {
@@ -108,6 +161,19 @@ export function PlaygroundApp({
                 <div className="playground-panel-header">
                   <div className="header-row">
                     <Logo />
+                    {enableAgentDevice &&
+                      controller.state.sessionViewState.connected && (
+                        <Segmented
+                          size="small"
+                          value={automationMode}
+                          disabled={modeSwitching}
+                          options={[
+                            { label: 'Midscene', value: 'midscene' },
+                            { label: 'Agent Device', value: 'agent-device' },
+                          ]}
+                          onChange={(value) => void switchAutomationMode(value)}
+                        />
+                      )}
                     <NavActions
                       showTooltipWhenEmpty={false}
                       showModelName={false}
@@ -117,13 +183,22 @@ export function PlaygroundApp({
                 </div>
 
                 <div className="playground-panel-playground">
-                  <PlaygroundConversationPanel
-                    controller={controller}
-                    appVersion={appVersion}
-                    branding={branding}
-                    playgroundConfig={playgroundConfig}
-                    title={title}
-                  />
+                  {enableAgentDevice && automationMode === 'agent-device' ? (
+                    <AgentDeviceConsole
+                      serverUrl={serverUrl}
+                      onCaseSaved={() =>
+                        setAgentPlannerRefreshToken((value) => value + 1)
+                      }
+                    />
+                  ) : (
+                    <PlaygroundConversationPanel
+                      controller={controller}
+                      appVersion={appVersion}
+                      branding={branding}
+                      playgroundConfig={playgroundConfig}
+                      title={title}
+                    />
+                  )}
                 </div>
               </div>
             </Panel>
@@ -143,6 +218,9 @@ export function PlaygroundApp({
                     serverUrl={serverUrl}
                     serverOnline={controller.state.serverOnline}
                     isUserOperating={controller.state.isUserOperating}
+                    automationMode={automationMode}
+                    agentDeviceBusy={agentDeviceBusy}
+                    agentPlannerRefreshToken={agentPlannerRefreshToken}
                   />
                 ) : (
                   <DisconnectedPreview />

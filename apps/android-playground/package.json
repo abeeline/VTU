@@ -11,6 +11,7 @@
   "dependencies": {
     "@midscene/playground-app": "workspace:*",
     "@midscene/shared": "workspace:*",
+    "agent-device": "0.20.5",
     "react": "18.3.1",
     "react-dom": "18.3.1"
   },

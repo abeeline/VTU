@@ -29,6 +29,9 @@ export interface PlaygroundPreviewProps {
   serverUrl: string;
   serverOnline: boolean;
   isUserOperating: boolean;
+  automationMode?: 'midscene' | 'agent-device';
+  agentDeviceBusy?: boolean;
+  agentPlannerRefreshToken?: number;
 }
 
 export function PlaygroundPreview(props: PlaygroundPreviewProps) {

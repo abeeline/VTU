@@ -11,6 +11,7 @@
     "build": "pnpm run build:packages && pnpm --filter android-playground run build && pnpm --filter @midscene/android-playground run build",
     "build:packages": "pnpm --filter @midscene/shared run build && pnpm --filter @midscene/core run build && pnpm --filter @midscene/playground run build && pnpm --filter @midscene/visualizer run build && pnpm --filter @midscene/playground-app run build && pnpm --filter @midscene/android run build",
     "build:android-playground": "pnpm --filter android-playground run build && pnpm --filter @midscene/android-playground run build",
+    "package:windows": "node scripts/build-windows-dist.mjs",
     "start:android-playground": "pnpm --filter @midscene/android-playground run dev:server",
     "lint": "biome check . --diagnostic-level=info --no-errors-on-unmatched"
   },
@@ -23,6 +24,7 @@
     "@rsbuild/plugin-svgr": "^1.2.2",
     "@rslib/core": "^0.18.3",
     "@types/node": "^18.0.0",
+    "esbuild": "0.25.12",
     "nx": "22.1.3",
     "typescript": "5.8.3",
     "vitest": "3.0.5",

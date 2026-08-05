@@ -16,3 +16,8 @@ declare module '*.svg?react' {
   >;
   export default ReactComponent;
 }
+
+declare module '*.png' {
+  const url: string;
+  export default url;
+}

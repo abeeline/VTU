@@ -8,11 +8,12 @@ export default function App() {
     <PlaygroundApp
       serverUrl={window.location.origin}
       appVersion={__APP_VERSION__}
-      title="Android Playground"
-      offlineTitle="Midscene Android Playground"
+      title="Android Agent Console"
+      offlineTitle="Android Agent Console"
       defaultDeviceType="android"
+      enableAgentDevice
       branding={{
-        title: 'Android Playground',
+        title: 'Android Agent Console',
         targetName: 'android',
       }}
     />

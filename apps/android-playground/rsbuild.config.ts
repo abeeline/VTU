@@ -36,7 +36,8 @@ export default defineConfig({
         sourceMap: true,
       },
       html: {
-        title: 'Vsion Test Unit Android Playground',
+        favicon: path.join(__dirname, 'src', 'favicon.ico'),
+        title: 'VTU Android Agent Console',
       },
     },
   },

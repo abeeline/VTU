@@ -69,15 +69,18 @@ export function EnvConfig({
       await sdk.overrideConfig(nextConfig);
       const result = await sdk.runConnectivityTest();
       setConnectivityResult(result);
-      if (result.passed) {
-        message.success('Model verification passed');
+      const allChecksPassed = result.checks.every((item) => item.passed);
+      if (allChecksPassed) {
+        message.success('Model saved and all checks passed');
         clearCloseTimer();
         closeTimerRef.current = window.setTimeout(() => {
           setIsModalOpen(false);
           closeTimerRef.current = null;
         }, 2000);
+      } else if (result.passed) {
+        message.warning('Model saved with compatibility warnings');
       } else {
-        message.warning('Model verification found issues');
+        message.warning('Model saved, but the connection check failed');
       }
     } catch (error) {
       const errorMessage =
@@ -91,6 +94,7 @@ export function EnvConfig({
             intent: 'default',
             modelName: useEnvConfig.getState().config.MIDSCENE_MODEL_NAME || '',
             modelFamily: undefined,
+            required: true,
             passed: false,
             durationMs: 0,
             message: errorMessage,
@@ -182,7 +186,7 @@ export function EnvConfig({
                 loading={connectivityLoading}
                 onClick={handleSaveAndRun}
               >
-                Save and Verify Model
+                Save and Test Model
               </Button>
             ) : null}
             <Button key="save" type="primary" onClick={handleOk}>
@@ -212,21 +216,30 @@ export function EnvConfig({
         </div>
         {connectivityResult ? (
           <Alert
-            type={connectivityResult.passed ? 'success' : 'warning'}
+            type={
+              connectivityResult.checks.every((item) => item.passed)
+                ? 'success'
+                : 'warning'
+            }
             showIcon
             message={
-              connectivityResult.passed
-                ? 'Model verification passed'
-                : 'Model verification failed'
+              connectivityResult.checks.every((item) => item.passed)
+                ? 'Model saved and all checks passed'
+                : connectivityResult.passed
+                  ? 'Model saved with compatibility warnings'
+                  : 'Model saved, but connection checks failed'
             }
             description={
               <div>
                 {connectivityResult.checks.map((item) => (
                   <div key={item.name}>
-                    {item.modelName} ({item.intent}):{' '}
+                    {item.modelName} ({item.intent},{' '}
+                    {item.required ? 'required' : 'compatibility'}):{' '}
                     {item.passed
                       ? 'OK.'
-                      : `Failed.${item.message ? ` ${item.message}` : ''}`}
+                      : `${item.required ? 'Failed.' : 'Warning.'}${
+                          item.message ? ` ${item.message}` : ''
+                        }`}
                   </div>
                 ))}
               </div>

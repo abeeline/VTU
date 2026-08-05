@@ -3,6 +3,7 @@ import {
   ArrowUpOutlined,
   CheckCircleOutlined,
   ClearOutlined,
+  ClockCircleOutlined,
   CloseCircleOutlined,
   CloseOutlined,
   DeleteOutlined,
@@ -16,6 +17,7 @@ import {
   PlaySquareOutlined,
   PlusOutlined,
   SaveOutlined,
+  SendOutlined,
   UploadOutlined,
 } from '@ant-design/icons';
 import type {
@@ -55,6 +57,7 @@ import React, {
 // Keep a runtime reference to React or biome will strip the import as
 // type-only, breaking SSR/test renders.
 void React;
+import { AgentDevicePlanner } from './AgentDevicePlanner';
 import {
   DeviceInteractionLayer,
   type DeviceSize,
@@ -89,6 +92,9 @@ interface PreviewRendererProps {
   serverUrl: string;
   serverOnline: boolean;
   isUserOperating: boolean;
+  automationMode?: 'midscene' | 'agent-device';
+  agentDeviceBusy?: boolean;
+  agentPlannerRefreshToken?: number;
 }
 
 function isNonLocalhostHttp(): boolean {
@@ -116,6 +122,17 @@ type PlannerStepReport = {
   title: string;
   status: 'success' | 'failed';
   updatedAt: number;
+};
+
+type AdbConsoleEntry = {
+  id: string;
+  command: string;
+  rawCommand?: string;
+  status: 'running' | 'success' | 'failed';
+  startedAt: number;
+  finishedAt?: number;
+  output?: string;
+  error?: string;
 };
 
 function escapeScriptJson(value: unknown): string {
@@ -271,6 +288,53 @@ function getExecutionErrorMessage(result: unknown): string | null {
   return JSON.stringify(error) || String(error);
 }
 
+function formatAdbError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string') return error;
+  if (error && typeof error === 'object' && 'message' in error) {
+    const messageValue = (error as { message?: unknown }).message;
+    if (typeof messageValue === 'string') return messageValue;
+  }
+  return JSON.stringify(error) || String(error);
+}
+
+function formatAdbResult(value: unknown): { output: string; error?: string } {
+  if (
+    value &&
+    typeof value === 'object' &&
+    'error' in value &&
+    typeof (value as { error?: unknown }).error === 'string' &&
+    (value as { error?: string }).error
+  ) {
+    return {
+      output: formatAdbError((value as { error: string }).error),
+      error: (value as { error: string }).error,
+    };
+  }
+
+  const result =
+    value && typeof value === 'object' && 'result' in value
+      ? (value as { result?: unknown }).result
+      : value;
+
+  if (typeof result === 'string') {
+    return { output: result || '(no output)' };
+  }
+
+  if (result === undefined || result === null || result === '') {
+    return { output: '(no output)' };
+  }
+
+  return { output: JSON.stringify(result, null, 2) };
+}
+
+function normalizeAdbShellCommand(command: string): string {
+  return command
+    .trim()
+    .replace(/^adb(?:\.exe)?(?:\s+-s\s+\S+)?\s+shell\s+/i, '')
+    .trim();
+}
+
 export function PreviewRenderer({
   connectingOverlay,
   onDeviceSizeChange,
@@ -283,6 +347,9 @@ export function PreviewRenderer({
   serverUrl,
   serverOnline,
   isUserOperating,
+  automationMode = 'midscene',
+  agentDeviceBusy = false,
+  agentPlannerRefreshToken,
 }: PreviewRendererProps) {
   const previewConnection = resolvePreviewConnectionInfo(
     runtimeInfo,
@@ -311,6 +378,11 @@ export function PreviewRenderer({
   const [scriptDrafts, setScriptDrafts] = useState<
     Record<string, PlannerScriptDraft>
   >({});
+  const [adbCommand, setAdbCommand] = useState('ping -c 4 8.8.8.8');
+  const [adbConsoleEntries, setAdbConsoleEntries] = useState<AdbConsoleEntry[]>(
+    [],
+  );
+  const [adbConsoleRunning, setAdbConsoleRunning] = useState(false);
 
   const envConfig = useEnvConfig();
 
@@ -323,6 +395,72 @@ export function PreviewRenderer({
   const triggerPlanUpload = () => {
     fileInputRefPlan.current?.click();
   };
+
+  const runAdbConsoleCommand = useCallback(
+    async (nextCommand?: string) => {
+      const rawCommand = (nextCommand ?? adbCommand).trim();
+      const command = normalizeAdbShellCommand(rawCommand);
+      if (!command || adbConsoleRunning) return;
+
+      setAdbCommand(rawCommand);
+      setAdbConsoleRunning(true);
+      const entryId = `adb-${Date.now()}-${Math.random()}`;
+      const startedAt = Date.now();
+      const pendingEntry: AdbConsoleEntry = {
+        id: entryId,
+        command,
+        rawCommand: rawCommand === command ? undefined : rawCommand,
+        status: 'running',
+        startedAt,
+      };
+
+      setAdbConsoleEntries((prev) => [pendingEntry, ...prev].slice(0, 20));
+
+      try {
+        const response = await playgroundSDK.executeAction(
+          'RunAdbShell',
+          {
+            type: 'RunAdbShell',
+            params: { command },
+          },
+          {},
+        );
+        const { output, error } = formatAdbResult(response);
+        const finishedAt = Date.now();
+        setAdbConsoleEntries((prev) =>
+          prev.map((entry) =>
+            entry.id === entryId
+              ? {
+                  ...entry,
+                  status: error ? 'failed' : 'success',
+                  output,
+                  error,
+                  finishedAt,
+                }
+              : entry,
+          ),
+        );
+      } catch (error) {
+        const finishedAt = Date.now();
+        setAdbConsoleEntries((prev) =>
+          prev.map((entry) =>
+            entry.id === entryId
+              ? {
+                  ...entry,
+                  status: 'failed',
+                  output: formatAdbError(error),
+                  error: formatAdbError(error),
+                  finishedAt,
+                }
+              : entry,
+          ),
+        );
+      } finally {
+        setAdbConsoleRunning(false);
+      }
+    },
+    [adbCommand, adbConsoleRunning, playgroundSDK],
+  );
 
   const moveScript = useCallback(
     (index: number, direction: 'up' | 'down') => {
@@ -986,7 +1124,7 @@ export function PreviewRenderer({
     setPlannerRunning(false);
     setActiveScriptId(null);
     setActiveStepIndex(-1);
-  }, [plannerScripts, plannerRunning, playgroundSDK, envConfig]);
+  }, [plannerScripts, plannerRunning, playgroundSDK, envConfig, serverUrl]);
 
   useEffect(() => {
     const handleAdd = (e: Event) => {
@@ -1254,6 +1392,7 @@ export function PreviewRenderer({
     >
       {/* Device preview container */}
       <div
+        className="preview-renderer-layout"
         style={{
           flex: 1,
           minHeight: 0,
@@ -1265,7 +1404,19 @@ export function PreviewRenderer({
           alignItems: 'stretch',
         }}
       >
-        {showTestPlanner && isAndroid && (
+        {isAndroid && automationMode === 'agent-device' && (
+          <aside className="agent-device-console agent-device-planner-sidebar">
+            <div className="agent-device-planner-title">
+              Agent Device Test Planner
+            </div>
+            <AgentDevicePlanner
+              serverUrl={serverUrl}
+              taskActive={agentDeviceBusy}
+              refreshToken={agentPlannerRefreshToken}
+            />
+          </aside>
+        )}
+        {showTestPlanner && isAndroid && automationMode === 'midscene' && (
           <div
             className="test-planner-sidebar"
             style={{
@@ -1446,8 +1597,286 @@ export function PreviewRenderer({
               )}
             </div>
 
+            {/* ADB Console */}
+            <div
+              style={{
+                order: 4,
+                padding: '10px 14px',
+                borderBottom: isDarkMode
+                  ? '1px solid rgba(255, 255, 255, 0.05)'
+                  : '1px solid #e2e8f0',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                }}
+              >
+                <span
+                  style={{
+                    fontWeight: 600,
+                    color: isDarkMode ? '#38bdf8' : '#0f172a',
+                    fontSize: '12px',
+                    textTransform: 'uppercase',
+                  }}
+                >
+                  ADB Console
+                </span>
+                <Tooltip title="Clear output">
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<ClearOutlined />}
+                    onClick={() => setAdbConsoleEntries([])}
+                    disabled={adbConsoleEntries.length === 0}
+                    style={{ color: isDarkMode ? '#94a3b8' : '#64748b' }}
+                  />
+                </Tooltip>
+              </div>
+
+              <Input.TextArea
+                value={adbCommand}
+                onChange={(event) => setAdbCommand(event.target.value)}
+                onPressEnter={(event) => {
+                  if (!event.shiftKey) {
+                    event.preventDefault();
+                    runAdbConsoleCommand();
+                  }
+                }}
+                disabled={adbConsoleRunning}
+                autoSize={{ minRows: 2, maxRows: 4 }}
+                placeholder="ping -c 4 8.8.8.8"
+                style={{
+                  fontFamily:
+                    'SFMono-Regular, Consolas, "Liberation Mono", Menlo, Courier, monospace',
+                  fontSize: '11px',
+                  borderRadius: '6px',
+                  resize: 'none',
+                }}
+              />
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: '1fr 1fr',
+                  gap: '6px',
+                }}
+              >
+                {[
+                  {
+                    label: 'wake',
+                    command:
+                      'input keyevent 224 && wm dismiss-keyguard && input swipe 200 700 200 200 300',
+                  },
+                  {
+                    label: 'airplane on',
+                    command: 'cmd connectivity airplane-mode enable',
+                  },
+                  {
+                    label: 'airplane off',
+                    command: 'cmd connectivity airplane-mode disable',
+                  },
+                  { label: 'ping', command: 'ping -c 4 8.8.8.8' },
+                  {
+                    label: 'iperf3',
+                    command: 'iperf3 -c 192.168.1.10 -t 10',
+                  },
+                ].map((preset) => (
+                  <Button
+                    key={preset.label}
+                    size="small"
+                    type="dashed"
+                    onClick={() => setAdbCommand(preset.command)}
+                    disabled={adbConsoleRunning}
+                    style={{
+                      fontSize: '10px',
+                      fontFamily:
+                        'SFMono-Regular, Consolas, "Liberation Mono", Menlo, Courier, monospace',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                    title={preset.command}
+                  >
+                    {preset.label}
+                  </Button>
+                ))}
+              </div>
+
+              <Button
+                type="primary"
+                size="small"
+                icon={
+                  adbConsoleRunning ? <LoadingOutlined /> : <SendOutlined />
+                }
+                onClick={() => runAdbConsoleCommand()}
+                disabled={!adbCommand.trim() || adbConsoleRunning}
+                style={{
+                  width: '100%',
+                  borderRadius: '6px',
+                  fontWeight: 600,
+                  background: adbConsoleRunning
+                    ? undefined
+                    : 'linear-gradient(135deg, #14b8a6, #0f766e)',
+                  border: 'none',
+                }}
+              >
+                {adbConsoleRunning ? 'Running' : 'Run Shell Command'}
+              </Button>
+
+              <div
+                style={{
+                  minHeight: 96,
+                  maxHeight: 220,
+                  overflowY: 'auto',
+                  borderRadius: '6px',
+                  border: isDarkMode
+                    ? '1px solid rgba(255, 255, 255, 0.06)'
+                    : '1px solid #e5e7eb',
+                  background: isDarkMode ? '#020617' : '#ffffff',
+                }}
+              >
+                {adbConsoleEntries.length === 0 ? (
+                  <div
+                    style={{
+                      padding: '24px 10px',
+                      textAlign: 'center',
+                      color: isDarkMode ? '#64748b' : '#94a3b8',
+                      fontSize: '11px',
+                    }}
+                  >
+                    No ADB output yet
+                  </div>
+                ) : (
+                  adbConsoleEntries.map((entry) => {
+                    const duration = entry.finishedAt
+                      ? `${((entry.finishedAt - entry.startedAt) / 1000).toFixed(1)}s`
+                      : 'running';
+                    const statusColor =
+                      entry.status === 'success'
+                        ? '#10b981'
+                        : entry.status === 'failed'
+                          ? '#ef4444'
+                          : '#38bdf8';
+                    return (
+                      <div
+                        key={entry.id}
+                        style={{
+                          padding: '8px',
+                          borderBottom: isDarkMode
+                            ? '1px solid rgba(255,255,255,0.05)'
+                            : '1px solid #f1f5f9',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '8px',
+                            marginBottom: '6px',
+                          }}
+                        >
+                          <span
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              color: statusColor,
+                              fontSize: '10px',
+                              fontWeight: 700,
+                              textTransform: 'uppercase',
+                            }}
+                          >
+                            {entry.status === 'running' ? (
+                              <LoadingOutlined />
+                            ) : entry.status === 'success' ? (
+                              <CheckCircleOutlined />
+                            ) : (
+                              <CloseCircleOutlined />
+                            )}
+                            {entry.status}
+                          </span>
+                          <span
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              color: isDarkMode ? '#64748b' : '#94a3b8',
+                              fontSize: '10px',
+                              flexShrink: 0,
+                            }}
+                          >
+                            <ClockCircleOutlined />
+                            {duration}
+                          </span>
+                        </div>
+                        <div
+                          style={{
+                            color: isDarkMode ? '#e2e8f0' : '#334155',
+                            fontFamily:
+                              'SFMono-Regular, Consolas, "Liberation Mono", Menlo, Courier, monospace',
+                            fontSize: '10px',
+                            marginBottom: '6px',
+                            wordBreak: 'break-all',
+                          }}
+                        >
+                          $ {entry.command}
+                        </div>
+                        {entry.rawCommand && (
+                          <div
+                            style={{
+                              color: isDarkMode ? '#64748b' : '#94a3b8',
+                              fontFamily:
+                                'SFMono-Regular, Consolas, "Liberation Mono", Menlo, Courier, monospace',
+                              fontSize: '10px',
+                              marginTop: '-4px',
+                              marginBottom: '6px',
+                              wordBreak: 'break-all',
+                            }}
+                          >
+                            normalized from: {entry.rawCommand}
+                          </div>
+                        )}
+                        <pre
+                          style={{
+                            margin: 0,
+                            color:
+                              entry.status === 'failed'
+                                ? '#ef4444'
+                                : isDarkMode
+                                  ? '#cbd5e1'
+                                  : '#475569',
+                            fontFamily:
+                              'SFMono-Regular, Consolas, "Liberation Mono", Menlo, Courier, monospace',
+                            fontSize: '10px',
+                            whiteSpace: 'pre-wrap',
+                            wordBreak: 'break-word',
+                          }}
+                        >
+                          {entry.output || 'Waiting for output...'}
+                        </pre>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
             {/* Script List */}
-            <div style={{ flex: 1, overflowY: 'auto', padding: '10px 14px' }}>
+            <div
+              style={{
+                order: 3,
+                flex: 1,
+                overflowY: 'auto',
+                padding: '10px 14px',
+              }}
+            >
               {plannerScripts.length === 0 ? (
                 <div
                   style={{

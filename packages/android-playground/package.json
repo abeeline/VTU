@@ -7,6 +7,9 @@
     "directory": "packages/android-playground"
   },
   "description": "Android playground for Midscene",
+  "engines": {
+    "node": ">=22.12"
+  },
   "main": "./dist/lib/index.js",
   "types": "./dist/types/index.d.ts",
   "module": "./dist/es/index.mjs",
@@ -42,6 +45,7 @@
     "@yume-chan/adb-server-node-tcp": "2.5.2",
     "@yume-chan/scrcpy": "2.3.0",
     "@yume-chan/stream-extra": "2.1.0",
+    "agent-device": "0.20.5",
     "cors": "^2.8.5",
     "express": "^4.21.2",
     "open": "10.1.0",

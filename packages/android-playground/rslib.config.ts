@@ -2,6 +2,9 @@ import { defineConfig } from '@rslib/core';
 import { createTypeCheckPlugin } from '../../scripts/rsbuild-utils.ts';
 
 export default defineConfig({
+  output: {
+    externals: ['agent-device'],
+  },
   lib: [
     {
       output: {

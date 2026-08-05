@@ -314,7 +314,8 @@ export function usePlaygroundExecution(options: UsePlaygroundExecutionOptions) {
       // Add result to list
       const plannerStep = options.plannerStep || {
         type: actionType,
-        prompt: value.prompt || JSON.stringify(value.params),
+        prompt:
+          value.prompt || (value.params ? JSON.stringify(value.params) : ''),
       };
       const resultItem: InfoListItem = {
         id: `result-${runningId}`,
@@ -391,7 +392,8 @@ export function usePlaygroundExecution(options: UsePlaygroundExecutionOptions) {
 
       const mainPlannerStep = {
         type: value.type,
-        prompt: value.prompt || JSON.stringify(value.params),
+        prompt:
+          value.prompt || (value.params ? JSON.stringify(value.params) : ''),
       };
       const hasFollowUpAssert =
         value.type === 'aiAct' && Boolean(value.assertPrompt?.trim());

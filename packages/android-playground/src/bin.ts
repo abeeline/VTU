@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { launchPreparedPlaygroundPlatform } from '@midscene/playground';
+import { normalizeConfiguredAdbPath, readAdbPathFile } from './adb-path-config';
 import { androidPlaygroundPlatform } from './platform';
 import ScrcpyServer from './scrcpy-server';
 
@@ -49,18 +50,23 @@ function findExecutableOnPath(
   return null;
 }
 
-function configureAdbEnv(adbPath: string, source: 'system' | 'portable') {
+function configureAdbEnv(
+  adbPath: string,
+  source: 'config-file' | 'environment' | 'system' | 'portable',
+) {
   const adbDir = path.dirname(adbPath);
   const sdkRoot =
     path.basename(adbDir).toLowerCase() === 'platform-tools'
       ? path.dirname(adbDir)
       : adbDir;
 
-  console.log(
-    source === 'system'
-      ? `[ADB] Using system ADB: ${adbPath}`
-      : `[ADB] System ADB was not found. Using installed portable ADB: ${adbPath}`,
-  );
+  const sourceLabels = {
+    'config-file': 'configured in adb-path.txt',
+    environment: 'configured by MIDSCENE_ADB_PATH',
+    system: 'found in the system PATH',
+    portable: 'installed with the portable package',
+  };
+  console.log(`[ADB] Using ADB ${sourceLabels[source]}: ${adbPath}`);
 
   process.env.MIDSCENE_ADB_PATH = adbPath;
   process.env.ANDROID_HOME = process.env.ANDROID_HOME || sdkRoot;
@@ -104,6 +110,43 @@ function downloadPortableAdb(installDir: string) {
 function configureAdb() {
   const binName = process.platform === 'win32' ? 'adb.exe' : 'adb';
   const execDir = path.dirname(process.execPath);
+  const pathFileConfig = readAdbPathFile(
+    uniquePaths([
+      path.join(execDir, 'adb-path.txt'),
+      path.join(execDir, '../adb-path.txt'),
+      path.resolve(__dirname, '../../adb-path.txt'),
+      path.resolve(__dirname, '../../../adb-path.txt'),
+      path.resolve(process.cwd(), 'adb-path.txt'),
+    ]),
+  );
+  const environmentAdbPath = process.env.MIDSCENE_ADB_PATH?.trim();
+  const explicitlyConfiguredAdb = pathFileConfig
+    ? {
+        adbPath: pathFileConfig.adbPath,
+        source: 'config-file' as const,
+        detail: pathFileConfig.configPath,
+      }
+    : environmentAdbPath
+      ? {
+          adbPath: normalizeConfiguredAdbPath(environmentAdbPath),
+          source: 'environment' as const,
+          detail: 'MIDSCENE_ADB_PATH',
+        }
+      : undefined;
+
+  if (explicitlyConfiguredAdb) {
+    if (!fs.existsSync(explicitlyConfiguredAdb.adbPath)) {
+      throw new Error(
+        `Configured ADB executable does not exist: ${explicitlyConfiguredAdb.adbPath} (source: ${explicitlyConfiguredAdb.detail})`,
+      );
+    }
+    configureAdbEnv(
+      explicitlyConfiguredAdb.adbPath,
+      explicitlyConfiguredAdb.source,
+    );
+    return;
+  }
+
   const portableAdbDirs = [
     // midscene-playground.exe layout: dist-windows/platform-tools
     path.join(execDir, 'platform-tools'),
@@ -185,8 +228,6 @@ process.on('uncaughtException', (error) => {
 const staticDir = resolveStaticDir();
 
 const main = async () => {
-  const { default: open } = await import('open');
-
   try {
     const scrcpyServer = new ScrcpyServer();
     const prepared = await androidPlaygroundPlatform.prepare({
@@ -201,12 +242,22 @@ const main = async () => {
     const playgroundServer = playgroundResult.server;
 
     console.log('');
-    console.log('✨ Midscene Android Playground is ready!');
-    console.log(`🎮 Playground: http://localhost:${playgroundServer.port}`);
+    console.log('✨ Android Agent Console is ready!');
+    console.log(`🎮 Console: http://localhost:${playgroundServer.port}`);
     console.log(`🔑 Generated Server ID: ${playgroundServer.id}`);
     console.log('');
 
-    open(`http://localhost:${playgroundServer.port}`);
+    const consoleUrl = `http://localhost:${playgroundServer.port}`;
+    try {
+      const { default: open } = await import('open');
+      await open(consoleUrl);
+    } catch (error) {
+      console.error(
+        '[Browser] Could not open the default browser automatically.',
+      );
+      console.error(`[Browser] Open this address manually: ${consoleUrl}`);
+      console.error('[Browser] Details:', error);
+    }
   } catch (error) {
     console.error('Failed to start servers:', error);
     process.exit(1);

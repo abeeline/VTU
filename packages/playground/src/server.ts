@@ -357,6 +357,9 @@ class PlaygroundServer {
   scrcpyPort?: number;
 
   private _initialized = false;
+  private controlGuard?: (
+    operation: 'execute' | 'interact',
+  ) => string | undefined;
 
   private readonly _mjpegHandler = new MjpegStreamHandler({
     getNativeUrl: () => this._activeConnection.agent?.interface?.mjpegStreamUrl,
@@ -440,6 +443,21 @@ class PlaygroundServer {
 
   get agent(): PageAgent | null {
     return this._activeConnection.agent;
+  }
+
+  setControlGuard(
+    guard?: (operation: 'execute' | 'interact') => string | undefined,
+  ): void {
+    this.controlGuard = guard;
+  }
+
+  hasActiveTask(): boolean {
+    return this.currentTaskId !== null;
+  }
+
+  private assertControlAllowed(operation: 'execute' | 'interact'): void {
+    const reason = this.controlGuard?.(operation);
+    if (reason) throw new Error(reason);
   }
 
   private assertNoActiveSessionForBaseStateUpdate(methodName: string): void {
@@ -1230,6 +1248,7 @@ class PlaygroundServer {
     this._app.post('/execute', async (req: Request, res: Response) => {
       let agent: PageAgent;
       try {
+        this.assertControlAllowed('execute');
         agent = this.getActiveAgentOrThrow();
       } catch (error) {
         return res.status(409).json({
@@ -1606,6 +1625,7 @@ class PlaygroundServer {
     this._app.post('/interact', async (req: Request, res: Response) => {
       let agent: PageAgent;
       try {
+        this.assertControlAllowed('interact');
         agent = this.getActiveAgentOrThrow();
       } catch (error) {
         return res.status(409).json({

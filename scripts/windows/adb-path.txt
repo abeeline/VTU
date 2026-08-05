@@ -1,0 +1,6 @@
+# Optional fixed ADB executable for managed Windows PCs.
+# The first non-comment line is used before MIDSCENE_ADB_PATH and system PATH.
+# Absolute path example:
+# C:\Android\platform-tools\adb.exe
+# Relative paths are resolved from this file, for example:
+# tools\approved-adb\adb.exe
