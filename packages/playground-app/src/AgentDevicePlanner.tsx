@@ -36,7 +36,11 @@ interface PlannerCase {
 interface ExplorationPlan {
   title: string;
   summary: string;
-  cases: Array<{ name: string; prompt: string }>;
+  cases: Array<{
+    name: string;
+    prompt: string;
+    milestones?: Array<{ title: string; acceptance: string }>;
+  }>;
 }
 
 interface SuiteTest {
@@ -81,7 +85,7 @@ interface AgentDevicePlannerProps {
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok || payload?.error) {
+  if (!response.ok) {
     throw new Error(payload?.error || `Request failed (${response.status})`);
   }
   return payload as T;
@@ -291,13 +295,16 @@ export function AgentDevicePlanner({
     if (!explorationGoal.trim()) return;
     setPlanning(true);
     try {
-      setExplorationPlan(
-        await requestJson<ExplorationPlan>(api('/planner/explorations/plan'), {
+      const plan = await requestJson<ExplorationPlan>(
+        api('/planner/explorations/plan'),
+        {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ goal: explorationGoal }),
-        }),
+        },
       );
+      setExplorationPlan(plan);
+      setTimeoutSeconds((current) => Math.max(current, 300));
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -526,6 +533,16 @@ export function AgentDevicePlanner({
                       )
                     }
                   />
+                  {item.milestones && item.milestones.length > 0 && (
+                    <ol className="agent-device-exploration-milestones">
+                      {item.milestones.map((milestone, milestoneIndex) => (
+                        <li key={`${milestoneIndex}-${milestone.title}`}>
+                          <strong>{milestone.title}</strong>
+                          <span>{milestone.acceptance}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
                 </div>
               ))}
             </div>

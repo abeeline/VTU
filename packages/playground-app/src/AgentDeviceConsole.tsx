@@ -116,7 +116,7 @@ function formatData(value: unknown): string {
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok || payload?.error) {
+  if (!response.ok) {
     throw new Error(payload?.error || `Request failed (${response.status})`);
   }
   return payload as T;
@@ -146,9 +146,12 @@ export function AgentDeviceConsole({
   const [saveCaseName, setSaveCaseName] = useState('');
   const [savingCase, setSavingCase] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [statusError, setStatusError] = useState<string>();
   const eventListRef = useRef<HTMLDivElement>(null);
   const followEventsRef = useRef(true);
-  const taskActive = Boolean(task && !task.finishedAt);
+  const taskRunning = task?.status === 'running';
+  const taskFinalizing = Boolean(task && !task.finishedAt && !taskRunning);
+  const taskActive = taskRunning || taskFinalizing;
 
   const api = useCallback(
     (path: string) => `${serverUrl.replace(/\/$/, '')}/agent-device${path}`,
@@ -179,9 +182,14 @@ export function AgentDeviceConsole({
           message.success('Agent Run status connection restored');
         }
         consecutiveFailures = 0;
+        setStatusError(undefined);
         setTask(next);
       } catch (error) {
         consecutiveFailures += 1;
+        const detail = error instanceof Error ? error.message : String(error);
+        setStatusError(
+          `Agent Run status update failed (${consecutiveFailures} attempt${consecutiveFailures === 1 ? '' : 's'}): ${detail}. The console will keep retrying automatically.`,
+        );
         if (consecutiveFailures === 1) {
           message.warning('Agent Run status is temporarily unavailable');
         }
@@ -224,6 +232,7 @@ export function AgentDeviceConsole({
         status: 'running',
         events: [],
       });
+      setStatusError(undefined);
       followEventsRef.current = true;
       setPrompt('');
     } catch (error) {
@@ -297,7 +306,7 @@ export function AgentDeviceConsole({
   );
 
   const statusIcon = useMemo(() => {
-    if (!task || !task.finishedAt) return <LoadingOutlined spin />;
+    if (!task || task.status === 'running') return <LoadingOutlined spin />;
     if (task.status === 'success') return <CheckCircleOutlined />;
     return <CloseCircleOutlined />;
   }, [task]);
@@ -328,18 +337,14 @@ export function AgentDeviceConsole({
                 <Tag
                   icon={statusIcon}
                   color={
-                    !task.finishedAt
+                    task.status === 'running'
                       ? 'processing'
                       : task.status === 'success'
                         ? 'success'
                         : 'error'
                   }
                 >
-                  {task.finishedAt
-                    ? task.status
-                    : task.status === 'running'
-                      ? 'running'
-                      : 'finalizing'}
+                  {task.status}
                 </Tag>
               </div>
               {task.events.map((event) => (
@@ -365,6 +370,9 @@ export function AgentDeviceConsole({
                   showIcon
                   message={task.summary || task.error}
                 />
+              )}
+              {statusError && (
+                <Alert type="error" showIcon message={statusError} />
               )}
             </>
           )}
@@ -489,14 +497,18 @@ export function AgentDeviceConsole({
             placeholder="Describe the Android task"
             disabled={taskActive}
           />
-          {taskActive ? (
+          {taskRunning ? (
             <Button
               danger
               icon={<StopOutlined />}
-              disabled={cancelling || task?.status !== 'running'}
-              loading={cancelling || task?.status !== 'running'}
+              disabled={cancelling}
+              loading={cancelling}
               onClick={() => void cancelTask()}
             />
+          ) : taskFinalizing ? (
+            <Tooltip title="Finalizing Agent Run artifacts">
+              <Button disabled icon={<LoadingOutlined spin />} />
+            </Tooltip>
           ) : (
             <Button
               type="primary"

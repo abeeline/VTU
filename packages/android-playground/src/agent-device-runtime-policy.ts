@@ -5,6 +5,76 @@ interface DecisionLike {
   args?: UnknownRecord;
 }
 
+interface PlanningContextOptions {
+  goal: string;
+  step: number;
+  maxSteps: number;
+  unchangedSnapshots: number;
+  history: unknown[];
+  snapshot: string;
+  milestones?: AgentMilestone[];
+}
+
+export interface AgentMilestone {
+  id: string;
+  title: string;
+  acceptance: string;
+  status: 'pending' | 'completed';
+  evidence?: string;
+}
+
+export interface AgentMilestoneUpdate {
+  id: string;
+  evidence: string;
+}
+
+export function buildAgentPlanningContext({
+  goal,
+  step,
+  maxSteps,
+  unchangedSnapshots,
+  history,
+  snapshot,
+  milestones,
+}: PlanningContextOptions): string {
+  const progress = milestones?.length
+    ? `\nPersistent test progress:\n${JSON.stringify(milestones)}`
+    : '';
+  return `Goal: ${goal}\nStep: ${step}/${maxSteps}\nConsecutive actions with no tree change: ${unchangedSnapshots}${progress}\nRecent actions: ${JSON.stringify(history).slice(-8000)}\nCurrent accessibility snapshot:\n${snapshot.slice(0, 30000)}`;
+}
+
+export function applyMilestoneUpdates(
+  milestones: AgentMilestone[],
+  updates: unknown,
+): AgentMilestone[] {
+  if (!Array.isArray(updates) || milestones.length === 0) return milestones;
+  const evidenceById = new Map<string, string>();
+  for (const update of updates) {
+    const record = asRecord(update);
+    const id = typeof record?.id === 'string' ? record.id.trim() : '';
+    const evidence =
+      typeof record?.evidence === 'string' ? record.evidence.trim() : '';
+    if (id && evidence) evidenceById.set(id, evidence);
+  }
+  if (evidenceById.size === 0) return milestones;
+  return milestones.map((milestone) => {
+    const evidence = evidenceById.get(milestone.id);
+    return evidence
+      ? { ...milestone, status: 'completed' as const, evidence }
+      : milestone;
+  });
+}
+
+export function hasPendingMilestones(milestones?: AgentMilestone[]): boolean {
+  return Boolean(
+    milestones?.some((milestone) => milestone.status !== 'completed'),
+  );
+}
+
+export function shouldCancelPlannerTaskOnTimeout(status: string): boolean {
+  return status === 'running';
+}
+
 function asRecord(value: unknown): UnknownRecord | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as UnknownRecord)

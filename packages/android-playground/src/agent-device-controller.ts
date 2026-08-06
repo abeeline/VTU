@@ -9,11 +9,20 @@ import type { Application, Request, Response } from 'express';
 import express from 'express';
 import { AgentDevicePlannerStore } from './agent-device-planner-store';
 import {
-  interactionResultChanged,
+  type AgentMilestone,
+  type AgentMilestoneUpdate,
+  applyMilestoneUpdates,
+  buildAgentPlanningContext,
+  hasPendingMilestones,
   interactionTargetError,
   normalizeAgentDecision,
+  shouldCancelPlannerTaskOnTimeout,
 } from './agent-device-runtime-policy';
-import { normalizeAgentScrollAmount } from './agent-device-scroll-policy';
+import {
+  type ScrollViewport,
+  buildFallbackSwipe,
+  normalizeAgentScrollAmount,
+} from './agent-device-scroll-policy';
 
 export type AndroidAutomationMode = 'midscene' | 'agent-device';
 type AgentDeviceClient = ReturnType<
@@ -44,6 +53,7 @@ interface AgentTask {
   sessionInterrupted?: boolean;
   events: AgentTaskEvent[];
   artifacts?: AgentTaskArtifacts;
+  milestones?: AgentMilestone[];
 }
 
 interface AgentTaskArtifacts {
@@ -80,6 +90,7 @@ interface PlannerExecutableCase {
   id: string;
   name: string;
   prompt: string;
+  milestones?: ExplorationMilestone[];
 }
 
 interface PlannerTestResult {
@@ -109,7 +120,16 @@ interface PlannerRunResult {
 interface ExplorationPlan {
   title: string;
   summary: string;
-  cases: Array<{ name: string; prompt: string }>;
+  cases: Array<{
+    name: string;
+    prompt: string;
+    milestones?: ExplorationMilestone[];
+  }>;
+}
+
+interface ExplorationMilestone {
+  title: string;
+  acceptance: string;
 }
 
 interface AgentDecision {
@@ -132,6 +152,7 @@ interface AgentDecision {
     | 'fail';
   args?: Record<string, unknown>;
   summary?: string;
+  progressUpdates?: AgentMilestoneUpdate[];
 }
 
 interface SnapshotNode extends Record<string, unknown> {
@@ -158,14 +179,20 @@ interface TaskSnapshot {
   accessibilityAvailable: boolean;
 }
 
+interface AgentHistoryEntry {
+  command: string;
+  args?: unknown;
+  result?: unknown;
+  reasoning?: string;
+}
+
 type ControllerOptions = {
   getDeviceId(): string | undefined;
   isMidsceneBusy(): boolean;
 };
 
 const MAX_AGENT_STEPS = 30;
-const MAX_EVENT_COUNT = 60;
-const MAX_EVENT_DATA_LENGTH = 4_000;
+const MAX_EVENT_COUNT = 200;
 const MAX_UNCHANGED_ACTIONS = 6;
 const STALL_RECOVERY_AFTER = 2;
 const TASK_OPERATION_TIMEOUT_MS = 60_000;
@@ -181,20 +208,6 @@ class TaskCancelledError extends Error {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function boundedEventData(data: unknown): unknown {
-  if (data === undefined) return undefined;
-  try {
-    const serialized = JSON.stringify(data);
-    if (serialized.length <= MAX_EVENT_DATA_LENGTH) return data;
-    return {
-      truncated: true,
-      preview: serialized.slice(0, MAX_EVENT_DATA_LENGTH),
-    };
-  } catch {
-    return { unavailable: 'Event data could not be serialized' };
-  }
 }
 
 function claimedSessionFromError(error: unknown): string | undefined {
@@ -750,12 +763,14 @@ export class AgentDeviceController {
         return client.interactions.click({
           ...base,
           ...this.interactionTarget(args),
+          settle: true,
           verify: true,
         } as never);
       case 'press':
         return client.interactions.press({
           ...base,
           ...this.interactionTarget(args),
+          settle: true,
           verify: true,
         } as never);
       case 'longpress':
@@ -764,12 +779,15 @@ export class AgentDeviceController {
           ...this.interactionTarget(args),
           durationMs:
             typeof args.durationMs === 'number' ? args.durationMs : undefined,
+          settle: true,
         } as never);
       case 'fill':
         return client.interactions.fill({
           ...base,
           ...this.interactionTarget(args),
           text: stringArg(args, 'text')!,
+          settle: true,
+          verify: true,
         } as never);
       case 'type':
         return client.interactions.type({
@@ -1227,11 +1245,22 @@ Return one JSON object only:
     const task = this.createTask(prompt);
     this.tasks.set(task.id, task);
     this.activeTask = task;
-    void this.serialized(() => this.runTask(task));
+    void this.serialized(() => this.runTask(task)).catch((error) => {
+      this.finishUnexpectedTaskFailure(task, error);
+    });
     return task;
   }
 
-  private createTask(prompt: string): AgentTask {
+  private createTask(
+    prompt: string,
+    milestoneDefinitions?: ExplorationMilestone[],
+  ): AgentTask {
+    const milestones = milestoneDefinitions?.map((milestone, index) => ({
+      id: `goal-${index + 1}`,
+      title: milestone.title,
+      acceptance: milestone.acceptance,
+      status: 'pending' as const,
+    }));
     return {
       id: `ad-task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       prompt,
@@ -1241,6 +1270,7 @@ Return one JSON object only:
       cancelController: new AbortController(),
       eventSequence: 0,
       events: [],
+      milestones: milestones?.length ? milestones : undefined,
       artifacts: {
         videoUrls: [],
         screenshotUrls: [],
@@ -1271,7 +1301,7 @@ Return one JSON object only:
       at: Date.now(),
       kind,
       message,
-      data: boundedEventData(data),
+      data,
     });
     if (task.events.length > MAX_EVENT_COUNT) task.events.shift();
   }
@@ -1329,16 +1359,11 @@ Return one JSON object only:
   }
 
   private async runTask(task: AgentTask): Promise<void> {
-    const history: Array<{
-      command: string;
-      args?: unknown;
-      result?: unknown;
-    }> = [];
+    const history: AgentHistoryEntry[] = [];
     let previousSnapshot = '';
     let unchangedSnapshots = 0;
     const attemptedStateActions = new Map<string, number>();
     let compareAfterMutation = false;
-    let lastMutationResult: unknown;
     let recoveryContext = '';
     let recordingStarted = false;
     let invalidDecisions = 0;
@@ -1360,31 +1385,14 @@ Return one JSON object only:
           return;
         }
 
-        let snapshot = await this.captureTaskSnapshot(task);
-        let snapshotFingerprint = snapshot.text.replace(/~s\d+/g, '~s#');
-        const verifiedMutationChange =
-          interactionResultChanged(lastMutationResult);
+        const snapshot = await this.captureTaskSnapshot(task);
+        const snapshotFingerprint = snapshot.text.replace(/~s\d+/g, '~s#');
         if (
           compareAfterMutation &&
           snapshotFingerprint === previousSnapshot &&
-          verifiedMutationChange !== true &&
           snapshot.accessibilityAvailable
         ) {
-          await this.taskOperation(
-            task,
-            'Fresh snapshot pause',
-            () => new Promise<void>((resolve) => setTimeout(resolve, 350)),
-          );
-          const freshSnapshot = await this.captureTaskSnapshot(task);
-          const freshFingerprint = freshSnapshot.text.replace(/~s\d+/g, '~s#');
-          if (freshFingerprint === previousSnapshot) {
-            unchangedSnapshots += 1;
-          } else {
-            snapshot = freshSnapshot;
-            snapshotFingerprint = freshFingerprint;
-            unchangedSnapshots = 0;
-            recoveryContext = '';
-          }
+          unchangedSnapshots += 1;
         } else if (compareAfterMutation) {
           unchangedSnapshots = 0;
           recoveryContext = '';
@@ -1421,6 +1429,11 @@ Return one JSON object only:
             text: snapshot.text,
           },
         );
+        this.addEvent(
+          task,
+          'status',
+          `Step ${step}: waiting for the planning model`,
+        );
 
         const decision = normalizeAgentDecision(
           await this.taskOperation(task, 'Agent planning', () =>
@@ -1430,6 +1443,7 @@ Return one JSON object only:
               history,
               step,
               unchangedSnapshots,
+              task.milestones,
             ),
           ),
         );
@@ -1437,7 +1451,48 @@ Return one JSON object only:
           this.addEvent(task, 'reasoning', decision.thought);
         }
 
+        if (task.milestones?.length && decision.progressUpdates) {
+          const previousMilestones = task.milestones;
+          task.milestones = applyMilestoneUpdates(
+            previousMilestones,
+            decision.progressUpdates,
+          );
+          const newlyCompleted = task.milestones.filter(
+            (milestone, index) =>
+              milestone.status === 'completed' &&
+              previousMilestones[index]?.status !== 'completed',
+          );
+          for (const milestone of newlyCompleted) {
+            this.addEvent(
+              task,
+              'status',
+              `Verified subgoal: ${milestone.title}`,
+              { id: milestone.id, evidence: milestone.evidence },
+            );
+          }
+        }
+
         if (decision.command === 'done') {
+          if (hasPendingMilestones(task.milestones)) {
+            const pending = task
+              .milestones!.filter((milestone) => milestone.status === 'pending')
+              .map((milestone) => `${milestone.id}: ${milestone.title}`)
+              .join('; ');
+            recoveryContext = `The task cannot finish yet because these planned verification subgoals remain pending: ${pending}. Continue with the first pending subgoal. Do not repeat completed subgoals.`;
+            history.push({
+              command: 'blocked-premature-done',
+              result: recoveryContext,
+              reasoning: decision.thought,
+            });
+            if (history.length > 8) history.shift();
+            this.addEvent(
+              task,
+              'observation',
+              'Blocked completion until the remaining exploratory subgoals are verified',
+              { pending },
+            );
+            continue;
+          }
           task.status = 'success';
           task.summary = decision.summary || 'Task completed';
           this.addEvent(task, 'status', task.summary);
@@ -1525,10 +1580,14 @@ Return one JSON object only:
           `${decision.command} action`,
           () => this.executeTaskAction(task, decision.command, args),
         );
-        history.push({ command: decision.command, args, result });
+        history.push({
+          command: decision.command,
+          args,
+          result,
+          reasoning: decision.thought,
+        });
         if (history.length > 8) history.shift();
         compareAfterMutation = this.actionMayMutate(decision.command, args);
-        lastMutationResult = result;
         this.addEvent(task, 'result', `${decision.command} completed`, result);
       }
       throw new Error(`Maximum step count (${MAX_AGENT_STEPS}) reached`);
@@ -1543,6 +1602,11 @@ Return one JSON object only:
       task.error = cancelled ? undefined : completionMessage;
       this.addEvent(task, cancelled ? 'status' : 'error', completionMessage);
     } finally {
+      if (task.status === 'running') {
+        task.status = 'failed';
+        task.error = 'Agent Run stopped without a terminal result';
+        this.addEvent(task, 'error', task.error);
+      }
       if (task.status === 'failed') {
         this.addEvent(
           task,
@@ -1550,11 +1614,39 @@ Return one JSON object only:
           'The failed run is being isolated so the next run can start with a fresh Agent Device session',
         );
       }
-      await this.finishTaskEvidence(task, recordingStarted);
-      if (task.status === 'failed') await this.closeSession();
-      task.finishedAt = Date.now();
-      if (this.activeTask?.id === task.id) this.activeTask = undefined;
+      try {
+        await this.finishTaskEvidence(task, recordingStarted);
+      } catch (error) {
+        this.addArtifactWarning(
+          task,
+          `Test evidence finalization failed: ${errorMessage(error)}`,
+        );
+      }
+      try {
+        if (task.status === 'failed') await this.closeSession();
+      } catch (error) {
+        this.addArtifactWarning(
+          task,
+          `Agent Device session cleanup failed: ${errorMessage(error)}`,
+        );
+      } finally {
+        task.finishedAt = Date.now();
+        if (this.activeTask?.id === task.id) this.activeTask = undefined;
+      }
     }
+  }
+
+  private finishUnexpectedTaskFailure(task: AgentTask, error: unknown): void {
+    if (task.finishedAt) return;
+    const message = `Agent Run stopped unexpectedly: ${errorMessage(error)}`;
+    task.status = task.cancelRequested ? 'cancelled' : 'failed';
+    task.summary = task.cancelRequested ? 'Cancelled by user' : task.summary;
+    task.error = task.cancelRequested ? undefined : message;
+    this.addEvent(task, task.cancelRequested ? 'status' : 'error', message);
+    task.finishedAt = Date.now();
+    if (this.activeTask?.id === task.id) this.activeTask = undefined;
+    task.sessionInterrupted = true;
+    void this.closeSession();
   }
 
   private async captureTaskSnapshot(task: AgentTask): Promise<TaskSnapshot> {
@@ -1624,6 +1716,21 @@ Return one JSON object only:
     try {
       return await this.executeCommand(command, args);
     } catch (error) {
+      if (
+        command === 'scroll' &&
+        errorMessage(error).includes(
+          'Active application interaction viewport is unavailable',
+        )
+      ) {
+        const result = await this.adbFallbackScroll(args);
+        this.addEvent(
+          task,
+          'observation',
+          'Agent Device viewport was unavailable; completed a small local ADB scroll and will verify it with a fresh snapshot',
+          result,
+        );
+        return result;
+      }
       if (!this.isNonApplicationWindowError(error)) throw error;
 
       this.helperReady = false;
@@ -1647,6 +1754,51 @@ Return one JSON object only:
     }
   }
 
+  private async adbFallbackScroll(
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const direction = stringArg(args, 'direction')!;
+    const amount = normalizeAgentScrollAmount(args.amount);
+    const ref = stringArg(args, 'ref', true)
+      ?.replace(/^@/, '')
+      .replace(/~s\d+$/, '');
+    const targetRect = ref
+      ? this.latestSnapshotNodes.get(ref)?.rect
+      : undefined;
+    const viewport = targetRect || (await this.androidScreenViewport());
+    const swipe = buildFallbackSwipe(direction, amount, viewport);
+    await this.adb([
+      'shell',
+      'input',
+      'swipe',
+      String(swipe.fromX),
+      String(swipe.fromY),
+      String(swipe.toX),
+      String(swipe.toY),
+      '300',
+    ]);
+    return {
+      message: `Scrolled ${direction} with local ADB viewport fallback`,
+      backend: 'local-adb-viewport-fallback',
+      direction,
+      amount,
+      viewport,
+      ...swipe,
+    };
+  }
+
+  private async androidScreenViewport(): Promise<ScrollViewport> {
+    const { stdout } = await this.adb(['shell', 'wm', 'size']);
+    const matches = Array.from(stdout.matchAll(/(\d+)x(\d+)/g));
+    const match = matches.at(-1);
+    const width = Number(match?.[1]);
+    const height = Number(match?.[2]);
+    if (!(width > 0 && height > 0)) {
+      throw new Error(`Unable to parse Android screen size: ${stdout.trim()}`);
+    }
+    return { x: 0, y: 0, width, height };
+  }
+
   private async createExplorationPlan(goal: string): Promise<ExplorationPlan> {
     const modelConfig = globalModelConfigManager.getModelConfig('planning');
     const response = await callAIWithObjectResponse<ExplorationPlan>(
@@ -1657,8 +1809,12 @@ Return one JSON object only:
 
 Every case prompt must include its own navigation/recovery expectations, concrete actions, observable expected results, and a safe stopping condition. Prefer behavior and user-visible outcomes over fixed coordinates or exact menu paths. Include negative, boundary, recovery, or cross-app coverage only when relevant. Do not output .ad commands, selectors, code, or implementation commentary.
 
+Each case must use exactly one concrete representative app, website, setting, or path. Examples introduced with "such as" are alternatives: select one of them and do not expand the case by trying another alternative after the selected target works. Keep each case achievable within five minutes, including visual verification.
+
+For each case, return 2 to 5 ordered milestones. A milestone is a durable subgoal with an observable acceptance condition. The last milestone must describe the final visible verification and safe stopping point.
+
 Return JSON only:
-{"title":"short plan title","summary":"coverage summary","cases":[{"name":"case name","prompt":"complete natural-language test specification"}]}`,
+{"title":"short plan title","summary":"coverage summary","cases":[{"name":"case name","prompt":"complete natural-language test specification for one selected target","milestones":[{"title":"short subgoal","acceptance":"observable completion evidence"}]}]}`,
         },
         { role: 'user', content: goal },
       ],
@@ -1678,10 +1834,29 @@ Return JSON only:
           item.prompt.trim(),
       )
       .slice(0, 8)
-      .map((item) => ({
-        name: item.name.trim(),
-        prompt: item.prompt.trim(),
-      }));
+      .map((item) => {
+        const milestones = Array.isArray(item.milestones)
+          ? item.milestones
+              .filter(
+                (milestone) =>
+                  milestone &&
+                  typeof milestone.title === 'string' &&
+                  milestone.title.trim() &&
+                  typeof milestone.acceptance === 'string' &&
+                  milestone.acceptance.trim(),
+              )
+              .slice(0, 5)
+              .map((milestone) => ({
+                title: milestone.title.trim(),
+                acceptance: milestone.acceptance.trim(),
+              }))
+          : [];
+        return {
+          name: item.name.trim(),
+          prompt: item.prompt.trim(),
+          milestones: milestones.length >= 2 ? milestones : undefined,
+        };
+      });
     if (cases.length === 0) {
       throw new Error('The model returned an empty exploratory test plan');
     }
@@ -1712,11 +1887,37 @@ Return JSON only:
             ),
           )
           .slice(0, 20)
-          .map((value, index) => ({
-            id: `exploration-${index + 1}`,
-            name: value.name.trim(),
-            prompt: value.prompt.trim(),
-          }))
+          .map((value, index) => {
+            const rawMilestones = (value as { milestones?: unknown })
+              .milestones;
+            const milestones = Array.isArray(rawMilestones)
+              ? rawMilestones
+                  .filter((milestone): milestone is ExplorationMilestone =>
+                    Boolean(
+                      milestone &&
+                        typeof milestone === 'object' &&
+                        typeof (milestone as ExplorationMilestone).title ===
+                          'string' &&
+                        typeof (milestone as ExplorationMilestone)
+                          .acceptance === 'string',
+                    ),
+                  )
+                  .slice(0, 5)
+                  .map((milestone) => ({
+                    title: milestone.title.trim(),
+                    acceptance: milestone.acceptance.trim(),
+                  }))
+                  .filter(
+                    (milestone) => milestone.title && milestone.acceptance,
+                  )
+              : [];
+            return {
+              id: `exploration-${index + 1}`,
+              name: value.name.trim(),
+              prompt: value.prompt.trim(),
+              milestones: milestones.length >= 2 ? milestones : undefined,
+            };
+          })
           .filter((value) => value.name && value.prompt)
       : [];
     const timeoutMs = this.boundedInteger(
@@ -1876,11 +2077,12 @@ Return JSON only:
 
     for (let attempt = 1; attempt <= run.options.retries + 1; attempt++) {
       if (run.cancelRequested) break;
-      const task = this.createTask(testCase.prompt);
+      const task = this.createTask(testCase.prompt, testCase.milestones);
       this.tasks.set(task.id, task);
       this.activePlannerTask = task;
       let timedOut = false;
       const timeout = setTimeout(() => {
+        if (!shouldCancelPlannerTaskOnTimeout(task.status)) return;
         timedOut = true;
         this.addEvent(
           task,
@@ -2152,7 +2354,10 @@ Return JSON only:
     const warnings = (task.artifacts?.warnings || [])
       .map((warning) => `<li>${escapeHtml(warning)}</li>`)
       .join('');
-    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Device Test Report</title><style>body{margin:0;background:#f5f6f8;color:#1f2937;font:14px Arial,sans-serif}header,main{max-width:1100px;margin:auto;padding:24px}header{background:#fff;border-bottom:1px solid #dfe3e8}h1{margin:0 0 12px;font-size:24px}h2{font-size:16px}.status{color:${statusColor};font-weight:700}.summary{white-space:pre-wrap}.media{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}section,figure{margin:0;padding:16px;background:#fff;border:1px solid #dfe3e8;border-radius:6px}video,img{display:block;width:100%;max-height:680px;object-fit:contain;background:#111}figcaption{margin-top:8px;color:#64748b}table{width:100%;border-collapse:collapse;background:#fff}th,td{padding:9px;border:1px solid #dfe3e8;text-align:left;vertical-align:top}pre{max-width:460px;margin:0;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:11px}@media(max-width:720px){header,main{padding:14px}table{display:block;overflow:auto}}</style></head><body><header><h1>Agent Device Test Report</h1><div class="status">${escapeHtml(task.status.toUpperCase())}</div><p>${escapeHtml(task.prompt)}</p><p class="summary">${escapeHtml(task.summary || task.error || '')}</p></header><main>${warnings ? `<section><h2>Evidence warnings</h2><ul>${warnings}</ul></section>` : ''}<h2>Evidence</h2><div class="media">${videos}${screenshots}</div><h2>Execution timeline</h2><table><thead><tr><th>Time</th><th>Type</th><th>Message</th><th>Data</th></tr></thead><tbody>${events}</tbody></table></main></body></html>`;
+    const milestones = task.milestones?.length
+      ? `<section><h2>Verification progress</h2><ol>${task.milestones.map((milestone) => `<li><strong>${escapeHtml(milestone.status.toUpperCase())}: ${escapeHtml(milestone.title)}</strong><div>${escapeHtml(milestone.acceptance)}</div>${milestone.evidence ? `<div>${escapeHtml(milestone.evidence)}</div>` : ''}</li>`).join('')}</ol></section>`
+      : '';
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Device Test Report</title><style>body{margin:0;background:#f5f6f8;color:#1f2937;font:14px Arial,sans-serif}header,main{max-width:1100px;margin:auto;padding:24px}header{background:#fff;border-bottom:1px solid #dfe3e8}h1{margin:0 0 12px;font-size:24px}h2{font-size:16px}.status{color:${statusColor};font-weight:700}.summary{white-space:pre-wrap}.media{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}section,figure{margin:0 0 16px;padding:16px;background:#fff;border:1px solid #dfe3e8;border-radius:6px}video,img{display:block;width:100%;max-height:680px;object-fit:contain;background:#111}figcaption{margin-top:8px;color:#64748b}table{width:100%;border-collapse:collapse;background:#fff}th,td{padding:9px;border:1px solid #dfe3e8;text-align:left;vertical-align:top}pre{max-width:460px;margin:0;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:11px}@media(max-width:720px){header,main{padding:14px}table{display:block;overflow:auto}}</style></head><body><header><h1>Agent Device Test Report</h1><div class="status">${escapeHtml(task.status.toUpperCase())}</div><p>${escapeHtml(task.prompt)}</p><p class="summary">${escapeHtml(task.summary || task.error || '')}</p></header><main>${warnings ? `<section><h2>Evidence warnings</h2><ul>${warnings}</ul></section>` : ''}${milestones}<h2>Evidence</h2><div class="media">${videos}${screenshots}</div><h2>Execution timeline</h2><table><thead><tr><th>Time</th><th>Type</th><th>Message</th><th>Data</th></tr></thead><tbody>${events}</tbody></table></main></body></html>`;
   }
 
   private stateActionKey(
@@ -2184,45 +2389,13 @@ Return JSON only:
     return `${command} ${JSON.stringify(args)}`;
   }
 
-  private planningHistory(
-    history: Array<{ command: string; args?: unknown; result?: unknown }>,
-  ): Array<{ command: string; args?: unknown; outcome?: unknown }> {
-    return history.slice(-6).map((item) => {
-      const result =
-        item.result && typeof item.result === 'object'
-          ? (item.result as Record<string, unknown>)
-          : undefined;
-      const evidence =
-        result?.evidence && typeof result.evidence === 'object'
-          ? (result.evidence as Record<string, unknown>)
-          : undefined;
-      const visualResult =
-        result?.visualResult && typeof result.visualResult === 'object'
-          ? (result.visualResult as Record<string, unknown>)
-          : undefined;
-      const outcome =
-        typeof item.result === 'string'
-          ? item.result
-          : visualResult?.answer ||
-            result?.actionOutcome ||
-            result?.message ||
-            (typeof evidence?.changedFromBefore === 'boolean'
-              ? { changedFromBefore: evidence.changedFromBefore }
-              : undefined);
-      return {
-        command: item.command,
-        args: item.args,
-        ...(outcome === undefined ? {} : { outcome }),
-      };
-    });
-  }
-
   private async decide(
     goal: string,
     snapshot: string,
-    history: Array<{ command: string; args?: unknown; result?: unknown }>,
+    history: AgentHistoryEntry[],
     step: number,
     unchangedSnapshots: number,
+    milestones?: AgentMilestone[],
   ): Promise<AgentDecision> {
     const modelConfig = globalModelConfigManager.getModelConfig('planning');
     const response = await callAIWithObjectResponse<AgentDecision>(
@@ -2231,6 +2404,10 @@ Return JSON only:
           role: 'system',
           content: `You control one Android device through agent-device accessibility snapshots, with screenshot vision available as a verification fallback. Choose exactly one next action. Prefer current @refs or semantic selectors over coordinates. Never invent a ref. Nodes marked clickable are action targets. When visible text has a clickable parent, click the parent's @ref. After each action the UI will be inspected again. Never repeat an action when the accessibility tree did not change. Use scroll for off-screen content; coordinate swipe is not available.
 
+Treat requested state changes as idempotent: when the current snapshot or visual evidence shows that a requested state is already satisfied, do not toggle it away and do not fail. Mark that subgoal complete in your thought, remember confirmed completed subgoals from recent action reasoning after navigating away, and continue with the remaining parts of the goal. Do not revisit a completed subgoal unless fresh evidence shows it is no longer satisfied.
+
+When persistent test progress is provided, work on the first pending subgoal and preserve completed ones. Report newly proven subgoals in progressUpdates as [{"id":"goal-1","evidence":"specific current snapshot or visual evidence"}]. Never report completion from intention or an action result alone. Do not use done while a planned subgoal remains pending.
+
 Use visual-inspect when the goal requires verifying what is visibly rendered, including text, numbers, measurements, icons, colors, charts, images, status-bar content, or values missing from the accessibility snapshot. It inspects the current screenshot and must receive args.question containing the exact fact to verify. Do not use ADB state as proof of a visible UI result. network-status is optional diagnostic data about the radio, not visual proof. Do not repeatedly call visual-inspect after it already returned a conclusive verdict.
 
 Scroll in small increments so nearby controls are not skipped. Use amount 0.2 to 0.3 and include the scrollable container ref when one is available. Inspect the new snapshot before deciding whether another scroll is needed; do not immediately reverse direction after one scroll merely because the target is still not visible.
@@ -2238,13 +2415,21 @@ Scroll in small increments so nearby controls are not skipped. Use amount 0.2 to
 For Android runtime permission prompts and native blocking dialogs, use alert with action get, wait, accept, or dismiss instead of guessing a coordinate. After any UI mutation, use only refs from the newest snapshot.
 
 Return one JSON object only:
-{"thought":"short reason","command":"click|press|longpress|fill|type|scroll|visual-inspect|network-status|alert|keyboard|back|home|wait|done|fail","args":{},"summary":"only for done/fail"}
+{"thought":"short reason","command":"click|press|longpress|fill|type|scroll|visual-inspect|network-status|alert|keyboard|back|home|wait|done|fail","args":{},"progressUpdates":[],"summary":"only for done/fail"}
 
 Target args: {"ref":"@e1~s2"} or {"selector":"role=button label=Settings"}; coordinates only when accessibility has no target. Use the dedicated home and back commands for system navigation; never express them as press with a key. fill also needs text. type needs text. scroll needs direction (up/down/left/right), the scrollable ref when available, and optional amount between 0.2 and 0.3. visual-inspect needs question. network-status takes no args. alert needs action and optional timeoutMs. keyboard needs action such as enter, hide, or dismiss. wait uses durationMs. Use done only when the accessibility snapshot or visual-inspect result proves the goal is complete. Treat a visual verdict of uncertain as unproven.`,
         },
         {
           role: 'user',
-          content: `Goal: ${goal}\nStep: ${step}/${MAX_AGENT_STEPS}\nConsecutive actions with no tree change: ${unchangedSnapshots}\nRecent actions: ${JSON.stringify(this.planningHistory(history)).slice(-4000)}\nCurrent accessibility snapshot:\n${snapshot.slice(0, 24000)}`,
+          content: buildAgentPlanningContext({
+            goal,
+            step,
+            maxSteps: MAX_AGENT_STEPS,
+            unchangedSnapshots,
+            history,
+            snapshot,
+            milestones,
+          }),
         },
       ],
       modelConfig,
@@ -2266,6 +2451,7 @@ Target args: {"ref":"@e1~s2"} or {"selector":"role=button label=Settings"}; coor
       error: task.error,
       events: task.events,
       artifacts: task.artifacts,
+      milestones: task.milestones,
       canSaveCase: task.status === 'success',
     };
   }
